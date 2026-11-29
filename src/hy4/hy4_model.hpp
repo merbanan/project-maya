@@ -78,6 +78,11 @@ struct Options {
                                   // and the caches as a start with this drafter has them - no warm-up, no measuring,
                                   // no 4-bit copies, no GPU fetch, nothing written (memory files, profile, room report)
     bool verbose = false;
+    std::string ablate;           // --ablate FILE: refusal directions projected out of the hyper-connections' streams
+                                  // entering every trunk layer and the head (alesha-pro's HY4F_ABLATE file: int32
+                                  // {layers + 1, hc, k, n_embd}, then F32 [layers + 1][hc][k][n_embd] orthonormal rows);
+                                  // a request's ablate=1 turns it on for its forwards (set_ablate)
+    float ablate_scale = 1.0f;    // --ablate-scale F: the projection's strength (1: the component along each row removed)
 };
 
 /// --drafting auto / on: the drafting a PC measured once is remembered by draft_file() in the line draft_key() names -
@@ -126,6 +131,9 @@ public:
     /// drafter; draft_default(): the drafts a round the loaded one is made for (3: the MTP block; the drafter's own
     /// count), draft_max() the most a round takes.
     bool has_dfly2() const;
+    /// --ablate: a refusal-direction file is loaded; set_ablate(on): the forwards after it project it out (or not)
+    bool has_ablate() const;
+    void set_ablate(bool on);
     bool has_draft() const { return has_mtp() || has_dfly2(); }
     /// The drafters the pack holds, loaded or not: 1 the MTP block, 2 the DFly2 drafter (bits); gpu_count(): the GPUs
     /// this start runs on

@@ -556,6 +556,10 @@ struct Model::Impl {
     std::vector<Layer> L;
     std::vector<Gpu> G;
     int head_gpu = 0;
+    // --ablate (Options::ablate): the refusal directions, a copy on every GPU; abl_on: the request's ablate=1
+    int abl_k = 0;
+    bool abl_on = false;
+    std::vector<float*> abl_dev;   // [GPU index]: [layers + 1][hc][k][n_embd]
     // the layer split's hand-offs from G[a] to G[b]: xfer[a * G.size() + b] (peer_setup) - kXPeer a peer copy (peer
     // access on, a test copy arrived right), kXDriver the same call without peer access (the driver's own route, its
     // test copy right), kXHost through pinned host memory (hand_off)
@@ -4820,6 +4824,42 @@ struct Model::Impl {
         }
         CK(cudaSetDevice(G[(size_t) head_gpu].dev));
 #endif
+        if (!o.ablate.empty() && !o.trial) {
+            if (tp > 1) {
+                err = "--ablate: not with tensor parallel (--tp 1)";
+                return false;
+            }
+            FILE* f = std::fopen(o.ablate.c_str(), "rb");
+            if (!f) {
+                err = "--ablate: cannot open " + o.ablate;
+                return false;
+            }
+            int32_t h[4] = {0, 0, 0, 0};
+            const bool hdr = std::fread(h, sizeof h, 1, f) == 1 && h[0] == g.n_layer + 1 && h[1] == g.hc && h[2] > 0 &&
+                             h[2] <= 64 && h[3] == g.n_embd;
+            std::vector<float> v(hdr ? (size_t) h[0] * h[1] * h[2] * h[3] : 0);
+            const bool full = hdr && std::fread(v.data(), sizeof(float), v.size(), f) == v.size();
+            std::fclose(f);
+            if (!full) {
+                err = "--ablate " + o.ablate + ": not a refusal-direction file of this model (int32 " +
+                      std::to_string(g.n_layer + 1) + ", " + std::to_string(g.hc) + ", k, " + std::to_string(g.n_embd) +
+                      ", then F32 rows; this one: " + std::to_string(h[0]) + ", " + std::to_string(h[1]) + ", " +
+                      std::to_string(h[2]) + ", " + std::to_string(h[3]) + ")";
+                return false;
+            }
+            abl_k = h[2];
+            abl_dev.assign(G.size(), nullptr);
+            for (size_t gi = 0; gi < G.size(); ++gi) {
+                CK(cudaSetDevice(G[gi].dev));
+                if (!G[gi].alloc(abl_dev[gi], v.size(), err)) return false;
+                CK(cudaMemcpy(abl_dev[gi], v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice));
+            }
+            CK(cudaSetDevice(G[(size_t) head_gpu].dev));
+            char ab[640];
+            std::snprintf(ab, sizeof ab, "INFO refusal ablation: %d directions a stream at %d points, scale %.2f (%s) - "
+                          "for the requests that ask (ablate=1)", abl_k, h[0], (double) o.ablate_scale, o.ablate.c_str());
+            info.push_back(ab);
+        }
         for (auto& gp : G) st.vram_gb += (double) gp.used / 1e9;
         st.load_s = now_s() - t0;
         char buf[512];
@@ -9424,6 +9464,9 @@ struct Model::Impl {
             if (l.eg >= 0 && !engram(l, gp, T, err)) return false;
             if (l.eg >= 0) lap("engram");
             if (inject && l.eg >= 0) ref_cmp("engram_out", l.il, gp, gp.x, nx, T);
+            if (abl_on && l.il >= 0 && l.il < g.n_layer)
+                k::ablate(gp.x, T, hc, E, abl_dev[(size_t) l.gpu] + (size_t) l.il * hc * abl_k * E, abl_k, o.ablate_scale,
+                          gp.s);
             if (!attention(l, gp, T, p0, err)) return false;
             lap(l.swa ? "attention, window" : "attention, indexed");
             if (inject) {
@@ -9476,6 +9519,9 @@ struct Model::Impl {
                    const float* x_in = nullptr) {
         const int E = g.n_embd, hc = g.hc;
         Gpu& hg = G[(size_t) head_gpu];
+        if (abl_on)   // (the pipelined chunk's x_in is stage 1's own copy: ablated where it is)
+            k::ablate(x_in ? const_cast<float*>(x_in) : hg.x, T, hc, E,
+                      abl_dev[(size_t) head_gpu] + (size_t) g.n_layer * hc * abl_k * E, abl_k, o.ablate_scale, hg.s);
         k::hc_head(x_in ? x_in : hg.x, T, hc, E, hh_fn, hh_scale, hh_base, g.eps, g.hc_eps, hg.hcur, hg.s, hc_el());
         dbg("hc_head", -1, hg, hg.hcur + (size_t) (T - 1) * E, 1, E);
         k::rmsnorm(hg.hcur, E, T, E, out_norm, g.eps, hg.hcur, E, hg.s);
@@ -11645,6 +11691,8 @@ bool Model::draft(int tok, int64_t pos, int n, float floor, std::vector<int>& d,
 }
 bool Model::has_mtp() const { return m->M.mtp; }
 bool Model::has_dfly2() const { return m->df.on; }
+bool Model::has_ablate() const { return m->abl_k > 0; }
+void Model::set_ablate(bool on) { m->abl_on = on && m->abl_k > 0; }
 int Model::pack_drafters() const {
     return (m->g.n_mtp > 0 ? 1 : 0) | (m->pk.num("dfly_layers") >= 1 ? 2 : 0);
 }

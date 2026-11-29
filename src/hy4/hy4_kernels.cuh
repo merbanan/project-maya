@@ -347,6 +347,9 @@ void pack16_rows(const float* x, int rows, int E, uint16_t* h, float* sc, cudaSt
 void unpack16_rows(const uint16_t* h, const float* sc, int rows, int E, float* y, cudaStream_t s);
 /// x[t][s] = e[t] for every stream s < hc (the window's embeddings into the hyper-connections' streams)
 void expand_streams(const float* e, int T, int hc, int E, float* x, cudaStream_t s);
+/// --ablate: x[t][s] -= scale * sum_j (x[t][s] . v[s][j]) v[s][j] for the k orthonormal rows v[s] of each stream s
+/// (v [hc][k][E]: the refusal directions out of the hyper-connections' streams)
+void ablate(float* x, int T, int hc, int E, const float* v, int k, float scale, cudaStream_t s);
 /// The waits that gave up since the start (this device's)
 unsigned wait_timeouts();
 /// A row's top token and its probability: out[0] = the argmax (ties: the lower id, as an int's bits), out[1] =

@@ -457,7 +457,7 @@ struct Lines {
     }
 };
 
-bool parse_gen(const std::string& line, Req& r) {
+bool parse_gen(const std::string& line, Req& r, bool* ablate = nullptr) {
     const bool geni = line.rfind("GENI ", 0) == 0;
     std::istringstream is(line.substr(geni ? 5 : 4));
     if (!(is >> r.max_new)) return false;
@@ -485,6 +485,9 @@ bool parse_gen(const std::string& line, Req& r) {
         else if (k == "think_end") r.think_end = std::atoi(v.c_str());
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
         else if (k == "dspark_conf" || k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);
+        else if (k == "ablate") {   // (--ablate: this request's forwards project the refusal directions out)
+            if (ablate) *ablate = std::atoi(v.c_str()) != 0;
+        }
         // (keys this engine does not use are taken and ignored)
     }
     return !r.ids.empty();
@@ -1146,6 +1149,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 st0.experts_vram, st0.experts_vram);
     for (const auto& l : m.vram_lines()) std::printf("%s\n", l.c_str());   // (the web app's map of the GPUs)
     if (m.has_dfly2()) std::printf("INFO dfly2=%d draft=%d\n", n_draft > 0 ? 1 : 0, n_draft);
+    if (m.has_ablate()) std::printf("INFO ablate=1\n");   // (the server's per-request switch: ablate=1 on a GEN line)
     if (!m.room_report().empty()) std::printf("INFO %s\n", m.room_report().c_str());   // (--room-report)
     if (const hy4::VisionGeo* vg = m.vision())   // (serve/hy4_vision.py's Geometry.from_info)
         std::printf("INFO vision=hy4 image_token=%d image_start=%d image_end=%d vision_patch=%d vision_merge=%d "
@@ -1176,6 +1180,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     in.start();
     std::vector<int> state;   // the tokens in the caches, positions 0 ..
     bool dirty = false;       // (the caches' conversation changed since it was taken back or set aside: Slots::put)
+    bool state_abl = false;   // (--ablate: whether the caches' rows were written with the projection on)
     std::vector<Held> held;   // the pictures in the caches (their first image token's position, their pixels' hash)
     struct Unpin {   // (a pinned buffer unpinned before its vector frees it)
         void* p;
@@ -1204,7 +1209,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         in.stop.store(false);
         in.wrap.store(false);
         Req r;
-        if (!parse_gen(line, r) || (line.rfind("GENI ", 0) == 0 && r.file.empty())) {
+        bool want_abl = false;
+        if (!parse_gen(line, r, &want_abl) || (line.rfind("GENI ", 0) == 0 && r.file.empty())) {
             std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> (GENI: the pictures' file before the ids)\n");
             done_cancel(r.ids.size());
             continue;
@@ -1258,6 +1264,11 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             if (back > 0) from = back;
             else if (lost) from = 0;
         }
+        // (--ablate: rows written with the projection the other way are not this request's - read it all again)
+        want_abl = want_abl && m.has_ablate();
+        if (want_abl != state_abl) from = 0;
+        m.set_ablate(want_abl);
+        state_abl = want_abl;
         state.resize(from);
         held.clear();
         {
@@ -2098,6 +2109,7 @@ int main(int argc, char** argv) {
     hy4::Options o;
     std::string ids_arg, kld;
     int gen = 0, chunks = 0;
+    bool ablate_default = true;   // (--ablate-default)
     bool top = false, serving = false;
     int trace = 0;
     int bench_layer = -1, bench_n = 16, bench_t = 1;
@@ -2210,6 +2222,9 @@ int main(int argc, char** argv) {
         else if (a == "--size") enc_size = next();
         else if (a == "--dump-image") enc_out = next();
         else if (a == "-v" || a == "--verbose") o.verbose = true;
+        else if (a == "--ablate") o.ablate = next();
+        else if (a == "--ablate-scale") o.ablate_scale = (float) std::atof(next().c_str());
+        else if (a == "--ablate-default") ablate_default = next() != "off";   // (--serve: each request's ablate=1)
         else {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
@@ -2268,6 +2283,7 @@ int main(int argc, char** argv) {
     // (--draft-more: the MTP block's drafts - the DFly2 drafter's round is one pass of its own count; a step's window,
     //  the token and its drafts, is kMaxWin positions at most: the added drafts within it)
     n_more = m.has_dfly2() ? 0 : std::min(n_more, std::max(0, hy4::k::kMaxWin - 1 - n_draft));
+    if (!serving) m.set_ablate(ablate_default);   // (--ablate outside --serve: every forward unless --ablate-default off)
     if (serving) return serve(m, eos, n_draft, floor, n_more, sure, need, o.pack);
     if (kld.rfind("topk:", 0) == 0) return run_kld_topk(m, kld.substr(5), chunks, kld_save);
     if (!kld.empty()) return run_kld(m, kld, chunks, kld_save);

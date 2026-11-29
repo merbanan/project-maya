@@ -4326,6 +4326,23 @@ void expand_streams(const float* e, int T, int hc, int E, float* x, cudaStream_t
     expand_kernel<<<(unsigned) std::min<size_t>(4096, (n + 255) / 256), 256, 0, s>>>(e, hc, E, n, x);
     check("expand_streams");
 }
+// --ablate: a block a (token, stream), the stream's k directions removed one after the other (grid (T, hc))
+__global__ void ablate_kernel(float* __restrict__ x, const float* __restrict__ v, int k, int E, int hc, float scale) {
+    float* r = x + ((size_t) blockIdx.x * hc + blockIdx.y) * E;
+    const float* d = v + (size_t) blockIdx.y * k * E;
+    for (int j = 0; j < k; ++j, d += E) {
+        float a = 0.0f;
+        for (int i = threadIdx.x; i < E; i += blockDim.x) a += r[i] * d[i];
+        a = block_sum(a) * scale;
+        for (int i = threadIdx.x; i < E; i += blockDim.x) r[i] -= a * d[i];
+        __syncthreads();
+    }
+}
+void ablate(float* x, int T, int hc, int E, const float* v, int k, float scale, cudaStream_t s) {
+    if (T <= 0 || k <= 0) return;
+    ablate_kernel<<<dim3((unsigned) T, (unsigned) hc), 256, 0, s>>>(x, v, k, E, hc, scale);
+    check("ablate");
+}
 unsigned wait_timeouts() {
     unsigned n = 0;
     if (cudaMemcpyFromSymbol(&n, g_wait_timeouts, sizeof n) != cudaSuccess) {
