@@ -3436,3 +3436,14 @@ unset.
 | Setting | Default | What it does |
 |---|---|---|
 | `--repeatable` / `MAYA_NC_REPEATABLE=1` | off | Opt-in cross-start repeatability for `maya-nemochonk` (zero speed cost to default runs): freezes `draft_policy` to its fixed cost curve and deterministic draft step cost (ignoring wall-clock `draft_ms`/`verify_ms` so greedy MTP chooses identical draft windows across starts), replaces load-time wall-clock `PrefillStageCost` microbenchmarks with deterministic fixed seeds, skips the startup multi-GPU bandwidth probe (`MAYA_NC_BW_PROBE`), and disables runtime expert promotion/rebalancing/hot-swapping (`promote_enabled_ = false`, `rebalance_every_ = 0`, `hot_swap_ = false`) |
+
+## NemoChonk Nano EXL3 directories
+
+The CPU backend can open the NemoChonk Nano EXL3 safetensors export directly. Pass
+its directory to `--model`, select `--backend cpu`, and supply token IDs with
+`--ids`, `--tokens`, or the serve protocol. The loader reads the sharded tensor
+index and keeps packed EXL3 matrices backed by the mapped shards. It decodes the
+token embedding table to FP32 at startup, which uses about 3 GiB for the 262144 by
+3072 table in the Preview export. Use the export's tokenizer to produce the IDs.
+This path supports the text trunk. GPU EXL3 kernels, vision, and EXL3 MTP are
+outside the current implementation.
