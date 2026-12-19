@@ -8,6 +8,7 @@
 #include "nc_cpu_iq_moe.h"
 #include "nc_cpu_moe.h"
 #include "nc_cuda.h"
+#include "nc_exl3.h"
 #include "nc_iq_gpu.h"
 #include "nc_mixed_plan.h"
 #include "nc_model.h"
@@ -18768,6 +18769,7 @@ struct DevMat {
     uint64_t       rb = 0, expert_stride = 0;
     const int4 *   q8_q = nullptr;
     const __half * q8_d = nullptr;
+    const gguf_tensor * packed = nullptr;
 };
 
 struct Workspace {
@@ -19239,6 +19241,7 @@ class cuda_backend final : public backend {
   public:
     cuda_backend(const model & m, const cuda_backend_options & opt) : m_(m), opt_(opt) {
         const hparams & hp = m.hp;
+        native_exl3_ = m.output && m.output->type == T_EXL3;
         E_ = hp.n_embd;
         S_ = hp.hc_mult;
         H_ = hp.n_head;
@@ -20790,6 +20793,10 @@ class cuda_backend final : public backend {
             auto mat = [&](const gguf_tensor * tp) -> DevMat {
                 DevMat dm;
                 if (!tp) { return dm; }
+                if (tp->type == T_EXL3) {
+                    total_model_bytes += tp->nbytes;
+                    return exl3_dense_meta(tp);
+                }
                 if (!devs_[(size_t) di].uma_direct && tp->type == T_Q8_0 && (tp->ne[0] % 32) == 0) {
                     total_model_bytes += tp->nbytes;
                     return upload_q8_packed(tp->data, (size_t) row_bytes(T_Q8_0, tp->ne[0]),
@@ -20868,6 +20875,12 @@ class cuda_backend final : public backend {
                     l.ffn_up_shexp = mat(t.ffn_up_shexp);
                     l.ffn_down_shexp = mat(t.ffn_down_shexp);
 
+                    if (native_exl3_) {
+                        l.ffn_up_exps = exl3_meta(t.ffn_up_exps);
+                        l.ffn_down_exps = exl3_meta(t.ffn_down_exps);
+                        total_model_bytes += t.ffn_up_exps->nbytes + t.ffn_down_exps->nbytes;
+                        return;
+                    }
                     l.ffn_up_exps = mat_meta(t.ffn_up_exps);
                     l.ffn_down_exps = mat_meta(t.ffn_down_exps);
                     l.up_stride = l.ffn_up_exps.expert_stride;
@@ -21858,7 +21871,7 @@ class cuda_backend final : public backend {
             uint64_t max_exp_dn_stride = 0;
             std::vector<uint64_t> layer_pair_bytes(n_layer_, 0);
             uint64_t mtp_pair_bytes = 0;
-            if (L_ > 0 && Fx_ > 0) {
+            if (!native_exl3_ && L_ > 0 && Fx_ > 0) {
                 for (uint32_t il = 0; il < n_layer_; ++il) {
                     if (m.layers[il].ffn == ffn_kind::moe) {
                         const uint64_t us = row_bytes(m.layers[il].ffn_up_exps->type, L_) * (uint64_t) Fx_;
@@ -24636,7 +24649,15 @@ class cuda_backend final : public backend {
             info_.preferred_prefill_chunk = batch_max_;
         }
 #endif
-        mem_.weights = total_model_bytes;
+#if defined(MAYA_USE_HIP)
+        if (native_exl3_) {
+            const uint64_t cap = opt_.expert_cache_mib < 0 ? UINT64_MAX : (uint64_t) opt_.expert_cache_mib << 20;
+            exl3_ = make_exl3_hip_device(devs_[0].runtime, opt_.vram_reserve, cap);
+            for (const gguf_tensor * t : exl3_dense_) { exl3_->warm_matrix(*t->ex, t->perm); }
+            info_.description += " [native EXL3]";
+        }
+#endif
+        mem_.weights = total_model_bytes + (native_exl3_ ? m.output->nbytes : 0);
         const uint64_t state_per = (uint64_t) gdp_count_ *
                                    (uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float) +
                                    (mtp_ ? (uint64_t) E_ * sizeof(float) : 0ull);
@@ -24686,7 +24707,7 @@ class cuda_backend final : public backend {
         }
         rp_bytes_ = 100 + 16ull * gdp_count_ + state_per;
         {
-            bool need_map = (env_flag("MAYA_NC_KEEP_MMAP") == 1) ||
+            bool need_map = native_exl3_ || (env_flag("MAYA_NC_KEEP_MMAP") == 1) ||
                             !host_regs_.regions.empty() ||
                             token_embd_on_host_ ||
                             mtp_token_embd_on_host_ ||
@@ -24781,6 +24802,7 @@ class cuda_backend final : public backend {
     }
 
     ~cuda_backend() override {
+        exl3_.reset();
         tprof_report();
         if (!tprof_ev_.empty()) {
             cudaSetDevice(devs_[0].runtime);
@@ -25043,7 +25065,7 @@ class cuda_backend final : public backend {
         }
         r.restore_points = 0;
         for (auto & kv : rps_) { r.restore_points += kv.second.bytes.size(); }
-        r.vram_used = weights_bytes_ + seq_vram;
+        r.vram_used = weights_bytes_ + seq_vram + (exl3_ ? exl3_->bytes() : 0);
         r.ram_used  = ram_bytes_ + seq_ram;
         return r;
     }
@@ -26964,10 +26986,29 @@ class cuda_backend final : public backend {
         return p;
     }
 
+    bool native_exl3_ = false;
+    std::shared_ptr<exl3_device> exl3_;
+    std::vector<const gguf_tensor *> exl3_dense_;
+
+    static DevMat exl3_meta(const gguf_tensor * t) {
+        DevMat dm;
+        dm.type = t->type;
+        dm.n_in = t->ne[0];
+        dm.n_out = t->ne[1];
+        dm.packed = t;
+        return dm;
+    }
+
+    DevMat exl3_dense_meta(const gguf_tensor * t) {
+        exl3_dense_.push_back(t);
+        return exl3_meta(t);
+    }
+
     void upload_globals(uint64_t & uploaded) {
         const int di = 0;
         auto raw = [&](const gguf_tensor * t) -> uint8_t * { return raw_view(*t, di, uploaded); };
         auto mat = [&](const gguf_tensor * t) -> DevMat {
+            if (t->type == T_EXL3) { return exl3_dense_meta(t); }
             DevMat dm;
             dm.d = raw(t);
             dm.type = t->type;
@@ -27880,6 +27921,10 @@ class cuda_backend final : public backend {
     void launch_gemv(const DevMat & w, const float * x, float * y, int expert = -1, Workspace * ws = nullptr,
                      bool reuse_q = false, cudaStream_t st = 0, bool relu2 = false) {
         if (w.n_out <= 0 || w.n_in <= 0) { return; }
+        if (w.packed != nullptr) {
+            launch_exl3(w, x, (int) w.n_in, y, (int) w.n_out, 1, st, relu2);
+            return;
+        }
         const uint8_t * p = w.d + (expert >= 0 ? (uint64_t) expert * w.expert_stride : 0);
         const int       n_out = (int) w.n_out, n_in = (int) w.n_in;
         const int       blocks = grid_for(n_out, 8);
@@ -28077,9 +28122,29 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
     }
 
+    void launch_exl3(const DevMat & w, const float * x, int xs, float * y, int ys,
+                     int T, cudaStream_t st, bool relu2) {
+        exl3_->matmul_device(*w.packed->ex, w.packed->perm, x, xs, T, y, ys, st);
+        if (relu2) {
+            const int n = (int) w.n_out;
+            if (ys == n) {
+                clamped_relu2_kernel<<<grid_for(T * n, 256), 256, 0, st>>>(y, T * n, 16.0f);
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    clamped_relu2_kernel<<<grid_for(n, 256), 256, 0, st>>>(y + (size_t) t * ys, n, 16.0f);
+                }
+            }
+            NCCK(cudaGetLastError());
+        }
+    }
+
     void launch_gemm(Workspace & ws, const DevMat & w, const float * x, int x_stride, float * y, int y_stride,
                      int T, bool reuse_q = false, cudaStream_t st = 0, bool relu2 = false) {
         if (T <= 0 || w.n_out <= 0 || w.n_in <= 0) { return; }
+        if (w.packed != nullptr) {
+            launch_exl3(w, x, x_stride, y, y_stride, T, st, relu2);
+            return;
+        }
         if (T == 1) {
             launch_gemv(w, x, y, -1, &ws, reuse_q, st, relu2);
             return;
@@ -28748,6 +28813,15 @@ class cuda_backend final : public backend {
                            const DevMat * const * mats, float * const * ys, const int * y_strides, int n_proj,
                            cudaStream_t st = 0) {
         if (T <= 0 || T > 8 || n_proj <= 1 || n_proj > 6 || (n_in % 32) != 0) { return false; }
+        if (mats[0]->packed != nullptr) {
+            std::array<exl3_projection, 6> out{};
+            for (int i = 0; i < n_proj; ++i) {
+                const gguf_tensor * t = mats[i]->packed;
+                if (!t || t->ne[0] != n_in) { return false; }
+                out[i] = {t->ex, t->perm, ys[i], y_strides[i]};
+            }
+            return exl3_->project_device(out.data(), n_proj, x, x_stride, T, st);
+        }
         Q8MultiBatch mb{};
         mb.n_proj = n_proj;
         int cur_blk = 0;
@@ -31002,6 +31076,32 @@ class cuda_backend final : public backend {
 
     void run_moe(LayerGpu & l, Workspace & w, int T, cudaStream_t st = 0, bool combine_add = true,
                  bool prefill_early = false) {
+        if (l.ffn_up_exps.packed != nullptr) {
+            launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T, false, st);
+            launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, false, st);
+            if (n_exp_ <= 512) {
+                router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+                                                          m_.hp.router_bias_space == "logit",
+                                                          m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
+            } else {
+                router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+                                                         m_.hp.router_bias_space == "logit",
+                                                         m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
+            }
+            NCCK(cudaGetLastError());
+            exl3_->read_routes_device(w.router_ids, T * (int) k_, st);
+            launch_gemm(w, l.ffn_up_shexp, w.ffn_in, (int) E_, w.buf_a, (int) Fx_, T, false, st, true);
+            launch_gemm(w, l.ffn_down_shexp, w.buf_a, (int) Fx_, w.ffn_out, (int) E_, T, false, st);
+            exl3_->routed_device(l.ffn_up_exps.packed->ex, l.ffn_down_exps.packed->ex, (int) n_exp_,
+                                 w.latent, T, (int) k_, w.router_wts, w.routed, st);
+            launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, st);
+            launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, st);
+            if (combine_add) {
+                add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
+                NCCK(cudaGetLastError());
+            }
+            return;
+        }
         if (l.has_helper) {
             const int slot = exch_slot_;
             exch_slot_ ^= 1;
@@ -36513,7 +36613,7 @@ class cuda_backend final : public backend {
 #else
         const bool graph_on = (env_flag("MAYA_NC_GRAPH") != 0);
 #endif
-        const bool can_graph = graph_on && !capturing && (embd == nullptr) && !(ws_lend_ && ws_big_active_) &&
+        const bool can_graph = graph_on && !native_exl3_ && !capturing && (embd == nullptr) && !(ws_lend_ && ws_big_active_) &&
                                (!any_ssd_) && !(any_ram_ && cpu_moe_ && !cpu_decode_off(T)) && (!mixed_helper_) &&
                                (!token_embd_on_host_) && (!use_vram_stage_) &&
 #if defined(MAYA_USE_HIP)
