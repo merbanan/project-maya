@@ -638,8 +638,14 @@ int run(int argc, char ** argv) {
     }
     if (a.model.empty()) { return fail("--model <file.gguf> is needed", 2); }
     const bool is_exl3 = nc::exl3_is_dir(a.model);
-    if (!a.info && a.backend != "cpu" && is_exl3) {
-        return fail("NemoChonk EXL3 directories require --backend cpu", 2);
+    if (!a.info && is_exl3 && a.backend != "cpu") {
+#if defined(NC_WITH_HIP)
+        if (a.backend != "hip" || a.gpus.size() > 1 || !a.layer_split.empty()) {
+            return fail("NemoChonk EXL3 supports CPU or one HIP device", 2);
+        }
+#else
+        return fail("NemoChonk EXL3 GPU inference requires a HIP build", 2);
+#endif
     }
     if (!a.serve && !a.info && !a.ids_mode) {
         return fail("nothing to do: give --serve, --info or --ids/--tokens", 2);
@@ -765,7 +771,7 @@ int run(int argc, char ** argv) {
 
     std::unique_ptr<nc::backend> be;
     try {
-        if (a.backend == "cpu") {
+        if (a.backend == "cpu" || is_exl3) {
             nc::cpu_backend_options c;
             c.n_threads = threads;
             c.n_ctx = ctx;
@@ -773,6 +779,15 @@ int run(int argc, char ** argv) {
             c.n_ubatch = (uint32_t) std::max<int64_t>(1, std::min<int64_t>(a.prefill_chunk, 4096));
             c.kv = a.kv;
             c.mtp = want_mtp;
+#if defined(NC_WITH_HIP)
+            if (is_exl3 && a.backend == "hip") {
+                constexpr uint64_t GiB = 1ull << 30;
+                if (a.reserve_gb >= 0x1p34) { return fail("--reserve-gb is too large", 2); }
+                const uint64_t reserve = a.reserve_gb_given ? (uint64_t) (a.reserve_gb * (double) GiB) : GiB;
+                c.exl3 = nc::make_exl3_hip_device(a.gpus.empty() ? 0 : a.gpus.front(), reserve,
+                                                 a.expert_cache_mib < 0 ? UINT64_MAX : (uint64_t) a.expert_cache_mib << 20);
+            }
+#endif
             be = nc::make_cpu_backend(*m, c);
         } else if (a.backend == "cuda" || a.backend == "hip" || a.backend == "sycl") {
 #if defined(NC_WITH_CUDA)
