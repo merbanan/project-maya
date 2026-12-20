@@ -87,6 +87,22 @@ bool relu2_moe(const Relu2Pick* picks, int count, const float* x, const float* w
 /// The same product with a plan supplied by another GPU kernel.
 bool relu2_moe_device(const Relu2Pick* picks, int count, int width, int ff, int cb,
                       const float* x, const float* weights, float* out, cudaStream_t s);
+/// Several tokens' routed experts (a draft verify window), each distinct expert's weights read once for all of
+/// its rows. A group: one expert and the routes (token * topk + position) that chose it, at most kMaxRelu2Rows.
+/// order[t * topk + i]: token t's routes in its own expert-id order (the order relu2_moe sums them in, so a row's
+/// bits are the one-token product's). groups and *n_groups come from another GPU kernel; max_groups is the launch
+/// size (blocks past *n_groups do nothing). hidden: tokens * topk * ff floats, partial: tokens * topk *
+/// ceil(ff / 512) * width floats.
+constexpr int kMaxRelu2Rows = 8;
+struct Relu2Group {
+    Mat up;
+    Mat down;
+    int rows = 0;
+    int entry[kMaxRelu2Rows] = {};
+};
+bool relu2_moe_groups_device(const Relu2Group* groups, const int* n_groups, int max_groups, const int* order,
+                             const int* entry_group, int tokens, int topk, int width, int ff, int cb, const float* x,
+                             const float* weights, float* hidden, float* partial, float* out, cudaStream_t s);
 
 #endif
 

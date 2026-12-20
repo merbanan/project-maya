@@ -1642,6 +1642,87 @@ __global__ void relu2_moe_reduce(Relu2Plan p) {
 }
 #endif
 
+#if defined(MAYA_USE_HIP)
+// relu2_moe for a verify window: one block per (group, column block); each warp one of the group's rows.
+struct Relu2GroupPlan {
+    const Relu2Group* groups;
+    const int* n_groups;
+    const int* order;
+    const int* entry_group;
+    int topk, width, ff, splits, split_width;
+    const float* x;
+    const float* weights;
+    float* hidden;
+    float* partial;
+    float* out;
+};
+
+template <int cb, bool Up>
+__global__ void EXL3_BOUNDS(2) relu2_groups_project(Relu2GroupPlan p) {
+    __shared__ __align__(16) MixSmem sm;
+    const int g = blockIdx.x, gi = blockIdx.y, split = blockIdx.z;
+    if (gi >= *p.n_groups) return;
+    const Relu2Group& grp = p.groups[gi];
+    const Mat& m = Up ? grp.up : grp.down;
+    const int nc = grp.rows, warp = threadIdx.x >> 5;
+    Xin x;
+    if (warp < nc) {
+        const int r = grp.entry[warp];
+        x.f = Up ? p.x + (size_t) (r / p.topk) * p.width : p.hidden + (size_t) r * p.ff;
+    }
+    const int begin = Up ? 0 : split * p.split_width;
+    const int end = Up ? m.k : min(m.k, begin + p.split_width);
+    mix_gemv<cb>(m.k2, m.trellis, m.ld ? m.ld : m.n / 16, g * 8, begin, end, x, m.suh, nc, sm);
+    const int col = g * kCols;
+    const float* acc = mix_out(m.k2, sm);
+    if constexpr (Up) {
+        if (warp < nc) {
+            float values[4];
+            block_out_r(acc + warp * kCols, m.svh + col, values);
+            const int c = col + (threadIdx.x & 31) * 4;
+            float* dst = p.hidden + (size_t) grp.entry[warp] * p.ff + c;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float act = fmaxf(0.0f, 16.0f * tanhf(values[j] * 0.0625f));
+                dst[j] = act * act;
+            }
+        }
+    } else {
+        split_store(acc, nc, [&](int c) {
+            return p.partial + ((size_t) grp.entry[c] * p.splits + split) * p.width + col;
+        });
+    }
+}
+
+// grid (width / 128, tokens): relu2_moe_reduce for each token, its routes in order[]
+__global__ void relu2_groups_reduce(Relu2GroupPlan p) {
+    __shared__ float contributions[kMaxRelu2Experts][kCols];
+    const int col = blockIdx.x * kCols, t = blockIdx.y, warp = threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    const int* order = p.order + (size_t) t * p.topk;
+    for (int e = warp; e < p.topk; e += kWarps) {
+        const int r = order[e];
+        float v[4] = {};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            for (int split = 0; split < p.splits; ++split) {
+                v[j] += p.partial[((size_t) r * p.splits + split) * p.width + col + lane * 4 + j];
+            }
+        }
+        had128(v, lane);
+        const uint16_t* scale = p.groups[p.entry_group[r]].down.svh + col + lane * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { contributions[e][lane * 4 + j] = v[j] * h2f(scale[j]); }
+    }
+    __syncthreads();
+    if (threadIdx.x < kCols) {
+        float sum = 0.0f;
+        for (int e = 0; e < p.topk; ++e) { sum += p.weights[order[e]] * contributions[e][threadIdx.x]; }
+        p.out[(size_t) t * p.width + col + threadIdx.x] = sum;
+    }
+}
+#endif
+
 // moe_gate_up_kernel, each expert at its class's K
 template <int cb>
 __global__ void EXL3_BOUNDS(2) moe_gate_up_mix_kernel(const KMoe a, const KMix mx) {
@@ -3847,12 +3928,24 @@ int mv_occ(int k2) {
 void mv_split(const Mat& m, int sms, int occ, int& S, int& kr, int call_groups = 0) {
     const bool many = occ >= 3;
     const int groups = std::max(m.n / kCols, call_groups);
-    const int kr_min = many ? 128 : 256, target = (many ? 4 : 2) * sms, P = occ * sms;
+    // MAYA_EXL3_MV_TARGET: blocks a launch aims for per SM (default 4 where an SM keeps three or more, else 2)
+    static const int target_env = [] {
+        const char* v = std::getenv("MAYA_EXL3_MV_TARGET");
+        return v ? std::max(1, std::atoi(v)) : 0;
+    }();
+    static const bool split_log = std::getenv("MAYA_EXL3_MV_LOG") != nullptr;
+    const int kr_min = many ? 128 : 256, target = (target_env ? target_env : (many ? 4 : 2)) * sms, P = occ * sms;
     S = (m.k + kMaxKR - 1) / kMaxKR;
     while (groups * S < target && m.k / (S * 2) >= kr_min) S *= 2;
     if (!many && groups * S > P && 2 * groups * S < 3 * P && m.k / (S * 2) >= kr_min) S *= 2;
     kr = ((m.k + S - 1) / S + 127) / 128 * 128;
     S = (m.k + kr - 1) / kr;
+    if (split_log) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 24)
+            std::fprintf(stderr, "exl3 mv_split: %d x %d K2 %d sms %d occ %d groups %d -> S %d kr %d\n", m.k, m.n, m.k2,
+                         sms, occ, groups, S, kr);
+    }
 }
 
 }  // namespace
@@ -4181,6 +4274,39 @@ bool relu2_moe(const Relu2Pick* picks, int count, const float* x, const float* w
     p.weights = weights;
     p.out = out;
     return launch_relu2_moe(p, cb, s);
+}
+
+bool relu2_moe_groups_device(const Relu2Group* groups, const int* n_groups, int max_groups, const int* order,
+                             const int* entry_group, int tokens, int topk, int width, int ff, int cb, const float* x,
+                             const float* weights, float* hidden, float* partial, float* out, cudaStream_t s) {
+    if (tokens < 1 || topk < 1 || topk > kMaxRelu2Experts || max_groups < 1 || cb < 0 || cb > 2 ||
+        width <= 0 || ff <= 0 || width % kCols || ff % kCols) { return false; }
+    Relu2GroupPlan p{};
+    p.groups = groups;
+    p.n_groups = n_groups;
+    p.order = order;
+    p.entry_group = entry_group;
+    p.topk = topk;
+    p.width = width;
+    p.ff = ff;
+    p.split_width = 512;
+    p.splits = (ff + p.split_width - 1) / p.split_width;
+    p.x = x;
+    p.weights = weights;
+    p.hidden = hidden;
+    p.partial = partial;
+    p.out = out;
+    auto project = [&](auto codebook) {
+        constexpr int CB = decltype(codebook)::value;
+        relu2_groups_project<CB, true><<<dim3(ff / kCols, max_groups), kThreads, 0, s>>>(p);
+        relu2_groups_project<CB, false><<<dim3(width / kCols, max_groups, p.splits), kThreads, 0, s>>>(p);
+    };
+    if (cb == 0) { project(std::integral_constant<int, 0>{}); }
+    else if (cb == 1) { project(std::integral_constant<int, 1>{}); }
+    else { project(std::integral_constant<int, 2>{}); }
+    relu2_groups_reduce<<<dim3(width / kCols, tokens), kThreads, 0, s>>>(p);
+    launch_check("relu2_moe_groups");
+    return true;
 }
 
 bool relu2_moe_device(const Relu2Pick* picks, int count, int width, int ff, int cb,

@@ -274,9 +274,11 @@ struct mapped_miss {
     int32_t expert;
 };
 
+// A decode step's misses (topk at most) or a verify window's (its distinct cold experts, kMaxWindowRoutes at most).
+constexpr int kMaxWindowRoutes = 64;
 struct mapped_miss_batch {
     int count;
-    mapped_miss items[x3::kMaxRelu2Experts];
+    mapped_miss items[kMaxWindowRoutes];
 };
 
 struct mapped_layout {
@@ -351,6 +353,104 @@ __global__ void select_mapped_experts(const mapped_expert * table, uint64_t laye
     if (stats) {
         stats[0] += count - cold;
         stats[1] += count;
+        stats[2] += (unsigned long long) cold * layout.offset[6];
+    }
+}
+
+// A verify window's routes (tokens * topk) grouped by expert: each distinct expert is looked up in the decode
+// slots once and staged once, however many of the window's rows chose it. Writes the groups for
+// relu2_moe_groups_device, each row's routes in expert-id order (order: the one-token kernel's summing order),
+// each route's group (entry_group) and the misses to stage. staging holds tokens * topk pairs, so an expert whose
+// slot set is taken by this window's other experts always has a place.
+__global__ void select_mapped_groups(const mapped_expert * table, uint64_t layer_key, const int32_t * ids, int tokens,
+                                     int topk, x3::Relu2Group * groups, int * n_groups, int * order, int * entry_group,
+                                     mapped_miss_batch * misses, uint8_t * staging, mapped_layout layout,
+                                     mapped_cache_entry * cache, int capacity, uint8_t * cache_data,
+                                     uint32_t * cache_clock, unsigned long long * stats) {
+    const int routes = tokens * topk;
+    for (int t = 0; t < tokens; ++t) {
+        int * row = order + t * topk;
+        for (int i = 0; i < topk; ++i) {
+            const int r = t * topk + i;
+            int j = i;
+            for (; j > 0 && ids[row[j - 1]] > ids[r]; --j) { row[j] = row[j - 1]; }
+            row[j] = r;
+        }
+    }
+    int sorted[kMaxWindowRoutes];
+    for (int r = 0; r < routes; ++r) {
+        int j = r;
+        for (; j > 0 && ids[sorted[j - 1]] > ids[r]; --j) { sorted[j] = sorted[j - 1]; }
+        sorted[j] = r;
+    }
+    const uint32_t now = capacity > 0 ? ++*cache_clock : 0;
+    int selected_slots[kMaxWindowRoutes];
+    int cold = 0, n = 0, staged = 0;
+    unsigned long long hit_routes = 0;
+    for (int i = 0; i < routes;) {
+        const int e = ids[sorted[i]];
+        int rows = 0;
+        auto & grp = groups[n];
+        for (; i < routes && ids[sorted[i]] == e; ++i) {
+            grp.entry[rows++] = sorted[i];
+            entry_group[sorted[i]] = n;
+        }
+        grp.rows = rows;
+        const auto & entry = table[e];
+        auto weights = entry.weights;
+        selected_slots[n] = -1;
+        bool miss = false;
+        if (entry.cold) {
+            uint8_t * base = nullptr;
+            bool hit = false;
+            if (capacity > 0) {
+                const int first = mapped_cache_first(layer_key, e, capacity);
+                int chosen = -1;
+                uint32_t oldest = 0;
+                for (int j = first; j < first + mapped_cache_ways; ++j) {
+                    bool in_use = false;
+                    for (int prev = 0; prev < n; ++prev) { in_use |= selected_slots[prev] == j; }
+                    if (in_use) { continue; }
+                    const auto & saved = cache[j];
+                    if (saved.layer == layer_key && saved.expert == e) {
+                        hit = true;
+                        chosen = j;
+                        break;
+                    }
+                    const uint32_t age = saved.layer ? now - saved.touched : UINT32_MAX;
+                    if (chosen < 0 || age > oldest) {
+                        chosen = j;
+                        oldest = age;
+                    }
+                }
+                if (chosen >= 0) {
+                    selected_slots[n] = chosen;
+                    base = cache_data + (size_t) chosen * layout.offset[6];
+                    cache[chosen] = {layer_key, e, now};
+                }
+            }
+            if (base == nullptr) { base = staging + (size_t) (staged++) * layout.offset[6]; }
+            if (!hit) {
+                misses->items[cold++] = {base, e};
+                miss = true;
+            }
+            weights.up.trellis = reinterpret_cast<const uint32_t *>(base);
+            weights.up.suh = reinterpret_cast<const uint16_t *>(base + layout.offset[1]);
+            weights.up.svh = reinterpret_cast<const uint16_t *>(base + layout.offset[2]);
+            weights.down.trellis = reinterpret_cast<const uint32_t *>(base + layout.offset[3]);
+            weights.down.suh = reinterpret_cast<const uint16_t *>(base + layout.offset[4]);
+            weights.down.svh = reinterpret_cast<const uint16_t *>(base + layout.offset[5]);
+        }
+        grp.up = weights.up;
+        grp.down = weights.down;
+        if (!miss) { hit_routes += (unsigned long long) rows; }
+        ++n;
+    }
+    *n_groups = n;
+    misses->count = cold;
+    if (stats) {
+        stats[0] += hit_routes;
+        stats[1] += routes;
         stats[2] += (unsigned long long) cold * layout.offset[6];
     }
 }
@@ -533,6 +633,11 @@ public:
         sort_wmma_rows_ = sort_rows && std::atoi(sort_rows) != 0;
         const char * shared_slots = std::getenv("MAYA_NC_EXL3_SHARED_SLOTS");
         shared_slots_ = !shared_slots || std::atoi(shared_slots) != 0;
+        const char * grouped_rows = std::getenv("MAYA_NC_EXL3_GROUPED_VERIFY");
+        grouped_rows_ = grouped_rows && std::atoi(grouped_rows) != 0;
+        if (const char * blocks = std::getenv("MAYA_NC_EXL3_STAGE_BLOCKS")) {
+            stage_blocks_ = std::clamp(std::atoi(blocks), 16, 2048);
+        }
         const char * bulk = std::getenv("MAYA_NC_EXL3_BULK_WMMA");
         bulk_wmma_ = bulk && std::atoi(bulk) != 0;
         if (const char * rows = std::getenv("MAYA_NC_EXL3_BULK_MIN_ROWS")) {
@@ -762,6 +867,8 @@ public:
     }
 
 
+    bool mapped_rows_ready(int tokens) const override { return tokens <= 1 || !grouped_rows_ || rows_ready_ >= tokens; }
+
     bool routed_from_device_ids(const exl3_mat * up, const exl3_mat * down, int experts,
                                 const float * latent, int tokens, int topk, const int32_t * ids,
                                 const float * weights, float * result, void * stream) override {
@@ -809,16 +916,45 @@ public:
         auto * misses = reinterpret_cast<mapped_miss_batch *>(direct_misses_.data);
         auto * stats = reinterpret_cast<unsigned long long *>(direct_stats_.data);
         auto * cache = reinterpret_cast<mapped_cache_entry *>(direct_cache_keys_.data);
-        // A verify window runs its rows one after another on the stream: a row's misses land in the decode
-        // slots, so the rows after it that route to the same expert find it there and stage nothing.
         const int width = up[0].k;
+        if (tokens > 1 && grouped_rows_ && tokens * topk <= kMaxWindowRoutes && tokens <= x3::kMaxRelu2Rows) {
+            // A verify window at once: each distinct expert staged once and its weights read once for all its rows.
+            const int routes = tokens * topk;
+            const size_t splits = ((size_t) up[0].n + 511) / 512;
+            grow(rows_groups_, (size_t) routes * sizeof(x3::Relu2Group));
+            grow(rows_count_, sizeof(int));
+            grow(rows_order_, (size_t) routes * sizeof(int));
+            grow(rows_entry_group_, (size_t) routes * sizeof(int));
+            grow(rows_stage_, pair * (size_t) routes);
+            grow(rows_hidden_, (size_t) routes * up[0].n * sizeof(float));
+            grow(rows_partial_, (size_t) routes * splits * width * sizeof(float));
+            rows_ready_ = std::max(rows_ready_, tokens);
+            auto * groups = reinterpret_cast<x3::Relu2Group *>(rows_groups_.data);
+            auto * count = reinterpret_cast<int *>(rows_count_.data);
+            auto * order = reinterpret_cast<int *>(rows_order_.data);
+            auto * entry_group = reinterpret_cast<int *>(rows_entry_group_.data);
+            select_mapped_groups<<<1, 1, 0, stream_>>>(table, (uint64_t) (uintptr_t) up, ids, tokens, topk, groups, count,
+                                                     order, entry_group, misses, rows_stage_.data, layout, cache,
+                                                     direct_cache_slots_, direct_cache_.data,
+                                                     reinterpret_cast<uint32_t *>(direct_cache_clock_.data), stats);
+            if (!skip_stage_) { stage_mapped_experts<<<stage_blocks_, 256, 0, stream_>>>(table, misses, layout); }
+            check(cudaGetLastError(), "stage mapped verify experts");
+            const int prior = x3::launch_errors();
+            if (!x3::relu2_moe_groups_device(groups, count, routes, order, entry_group, tokens, topk, width, up[0].n,
+                                             up[0].cb, latent, weights, reinterpret_cast<float *>(rows_hidden_.data),
+                                             reinterpret_cast<float *>(rows_partial_.data), result, stream_) ||
+                x3::launch_errors() != prior) { throw error("EXL3 HIP: mapped verify launch failed"); }
+            return true;
+        }
+        // Otherwise the rows run one after another on the stream: a row's misses land in the decode slots, so
+        // the rows after it that route to the same expert find it there and stage nothing.
         for (int t = 0; t < tokens; ++t) {
             const int32_t * row_ids = ids + (size_t) t * topk;
             select_mapped_experts<<<1, 1, 0, stream_>>>(table, (uint64_t) (uintptr_t) up, row_ids, topk, picks, misses,
                                                       direct_stage_.data, layout, cache, direct_cache_slots_,
                                                       direct_cache_.data,
                                                       reinterpret_cast<uint32_t *>(direct_cache_clock_.data), stats);
-            stage_mapped_experts<<<96, 256, 0, stream_>>>(table, misses, layout);
+            if (!skip_stage_) { stage_mapped_experts<<<stage_blocks_, 256, 0, stream_>>>(table, misses, layout); }
             check(cudaGetLastError(), "stage mapped experts");
             const int prior = x3::launch_errors();
             if (!x3::relu2_moe_device(picks, topk, width, up[0].n, up[0].cb, latent + (size_t) t * width,
@@ -1611,6 +1747,15 @@ private:
     bool mapped_decode_ = false, mapped_prefill_ = false;
     std::unordered_map<const exl3_mat *, std::unique_ptr<direct_layer>> direct_layers_;
     device_buffer direct_picks_, direct_misses_, direct_stage_, direct_stats_;
+    // Verify windows (select_mapped_groups): MAYA_NC_EXL3_GROUPED_VERIFY=1 reads each distinct expert once for all
+    // of a window's rows. Off by default: under graph replay it measured no faster than the rows one at a time
+    // (85-86 vs 81-87 TG at d=2) and keeps ~0.2 GiB more VRAM.
+    bool grouped_rows_ = false;
+    int stage_blocks_ = 96;
+    // MAYA_NC_EXL3_SKIP_STAGE=1 (timing only, wrong output): mapped misses are not copied in.
+    bool skip_stage_ = std::getenv("MAYA_NC_EXL3_SKIP_STAGE") && std::atoi(std::getenv("MAYA_NC_EXL3_SKIP_STAGE")) != 0;   // MAYA_NC_EXL3_STAGE_BLOCKS: blocks reading a miss from host memory
+    int rows_ready_ = 0;
+    device_buffer rows_groups_, rows_count_, rows_order_, rows_entry_group_, rows_stage_, rows_hidden_, rows_partial_;
     device_buffer direct_cache_, direct_cache_keys_, direct_cache_clock_;
     int direct_cache_slots_ = 0;
     size_t direct_cache_pair_ = 0;

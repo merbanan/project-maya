@@ -58,6 +58,8 @@ public:
     virtual bool enable_mapped_routes(const std::vector<exl3_mapped_region> & regions) = 0;
     virtual bool mapped_routes_enabled() const = 0;
     virtual bool mapped_routes_ready(size_t layers) const = 0;
+    // A verify window of `tokens` rows has run eagerly once, so its buffers exist and a graph may capture it.
+    virtual bool mapped_rows_ready(int tokens) const = 0;
     // tokens rows (up to 8: a decode step or a draft verify window), each with its own topk ids and weights;
     // latent and result hold one row of width up[0].k per token.
     virtual bool routed_from_device_ids(const exl3_mat * up, const exl3_mat * down, int experts,

@@ -36697,7 +36697,8 @@ class cuda_backend final : public backend {
 #endif
         const bool mapped_graph_candidate = graph_on && exl3_ && exl3_->mapped_routes_enabled();
         static const bool verify_graph = env_flag("MAYA_NC_EXL3_VERIFY_GRAPH") != 0;
-        const bool mapped_graph = mapped_graph_candidate && exl3_mapped_rows(T) && (T == 1 || verify_graph) &&
+        const bool mapped_graph = mapped_graph_candidate && exl3_mapped_rows(T) &&
+                                  (T == 1 || (verify_graph && exl3_->mapped_rows_ready(T))) &&
                                   exl3_->mapped_routes_ready(native_exl3_mapped_layers_) &&
                                   (!token_embd_on_host_ || (devs_[0].ws.embd_row_d && devs_[0].ws.d_iota));
         const bool can_graph = graph_on && (!native_exl3_ || mapped_graph) && !capturing &&
