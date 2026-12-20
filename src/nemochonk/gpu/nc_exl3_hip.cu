@@ -5,6 +5,9 @@
 #include "maya/kernels/exl3.hpp"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include <cuda_fp16.h>
+#define ROCBLAS_BETA_FEATURES_API 1
+#include <rocblas/rocblas.h>
+#include <map>
 
 #include <algorithm>
 #include <array>
@@ -13,7 +16,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <list>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -132,6 +138,14 @@ private:
 };
 
 constexpr int block_size = 256;
+
+// FP16 rows [rows][n] (packed) -> F32 rows at y (ldy floats a row): the FP16 GEMM's output before its rotation
+__global__ void half_rows_to_float(const uint16_t * c16, int n, int rows, float * y, int ldy) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) rows * n) { return; }
+    const int r = (int) (i / n), c = (int) (i % n);
+    y[(size_t) r * ldy + c] = __half2float(__ushort_as_half(c16[i]));
+}
 
 __global__ void gather_expert_inputs(const float * latent, const int32_t * routes,
                                      float * x, int begin, int rows, int width, int topk) {
@@ -288,10 +302,66 @@ struct mapped_layout {
     }
 };
 
+// MAYA_NC_EXL3_CPU_MISSES=1: a decode row's missed experts split between the GPU (staged over PCIe) and the CPU
+// (computed from the pinned checkpoint), inside the graph. The select kernel gives every second miss to the CPU (its
+// route weight 0 on the GPU, the pick aimed at a resident expert so nothing is staged for it) and writes the jobs
+// here (mapped pinned memory); post_cpu_misses copies the row's input and raises `seq`; a worker thread computes the
+// experts and raises `done`; add_cpu_misses, after the GPU's own experts, waits for it and adds the CPU's rows.
+constexpr int kCpuMissMax = 8, kCpuMissWidth = 4096;
+struct cpu_miss_box {
+    unsigned seq;     // GPU -> CPU: the job's number
+    unsigned done;    // CPU -> GPU: the last job finished
+    unsigned error;   // GPU: a wait that timed out
+    int layer, count;
+    int expert[kCpuMissMax];
+    float weight[kCpuMissMax];
+    alignas(64) float x[kCpuMissWidth];
+    alignas(64) float out[kCpuMissWidth];
+};
+
+__global__ void post_cpu_misses(cpu_miss_box * box, const float * x, int width, unsigned * seq) {
+    if (box->count == 0) { return; }
+    for (int i = threadIdx.x; i < width; i += blockDim.x) { box->x[i] = x[i]; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const unsigned v = ++*seq;
+        __atomic_store_n(&box->seq, v, __ATOMIC_RELEASE);
+        __threadfence_system();
+    }
+}
+
+__global__ void add_cpu_misses(cpu_miss_box * box, float * y, int width, const unsigned * seq) {
+    __shared__ int ok;
+    if (box->count == 0) { return; }
+    if (threadIdx.x == 0) {
+        const unsigned want = *seq;
+        const uint64_t start = wall_clock64();
+        ok = 1;
+        while (__atomic_load_n(&box->done, __ATOMIC_ACQUIRE) != want) {
+            __builtin_amdgcn_s_sleep(2);
+            if (wall_clock64() - start > 100000000ull) {   // (wall_clock64: 100 MHz; one second)
+                box->error = want;
+                ok = 0;
+                break;
+            }
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (!ok) { return; }
+    for (int i = threadIdx.x; i < width; i += blockDim.x) { y[i] += __builtin_nontemporal_load(&box->out[i]); }
+}
+
 __global__ void select_mapped_experts(const mapped_expert * table, uint64_t layer_key, const int32_t * ids, int count,
                                      x3::Relu2Pick * picks, mapped_miss_batch * misses, uint8_t * staging,
                                      mapped_layout layout, mapped_cache_entry * cache, int capacity,
-                                     uint8_t * cache_data, uint32_t * cache_clock, unsigned long long * stats) {
+                                     uint8_t * cache_data, uint32_t * cache_clock, unsigned long long * stats,
+                                     cpu_miss_box * cpu = nullptr, int cpu_layer = 0, const float * route_w = nullptr,
+                                     float * gpu_w = nullptr) {
+    int cpu_n = 0, missed = 0;
+    const bool cpu_all = cpu && cpu->error == 0xFFFFFFFFu;   // (MAYA_NC_EXL3_CPU_MISSES=2: all misses but the first)
+    bool to_cpu[x3::kMaxRelu2Experts] = {};
     int order[x3::kMaxRelu2Experts];
     for (int i = 0; i < count; ++i) {
         int j = i;
@@ -331,11 +401,25 @@ __global__ void select_mapped_experts(const mapped_expert * table, uint64_t laye
                         oldest = age;
                     }
                 }
+                if (!hit && cpu && (cpu_all ? missed++ > 0 : (missed++ & 1)) && cpu_n < kCpuMissMax) {
+                    // (the CPU's: no slot taken, nothing staged; the pick aimed at a resident expert below)
+                    to_cpu[i] = true;
+                    cpu->expert[cpu_n] = e;
+                    cpu->weight[cpu_n++] = route_w[slot];
+                    picks[i] = pick;
+                    continue;
+                }
                 if (chosen >= 0) {
                     selected_slots[i] = chosen;
                     base = cache_data + (size_t) chosen * layout.offset[6];
                     cache[chosen] = {layer_key, e, now};
                 }
+            } else if (!hit && cpu && (cpu_all ? missed++ > 0 : (missed++ & 1)) && cpu_n < kCpuMissMax) {
+                to_cpu[i] = true;
+                cpu->expert[cpu_n] = e;
+                cpu->weight[cpu_n++] = route_w[slot];
+                picks[i] = pick;
+                continue;
             }
             if (!hit) {
                 misses->items[cold++] = {base, e};
@@ -350,8 +434,24 @@ __global__ void select_mapped_experts(const mapped_expert * table, uint64_t laye
         picks[i] = pick;
     }
     misses->count = cold;
+    if (cpu) {
+        // The GPU's weights: the CPU's routes 0, their picks aimed at a GPU-side expert (finite, times 0).
+        int donor = -1;
+        for (int i = 0; i < count && donor < 0; ++i) { if (!to_cpu[i]) { donor = i; } }
+        for (int i = 0; i < count; ++i) {
+            const int slot = picks[i].slot;
+            gpu_w[i] = to_cpu[i] ? 0.0f : route_w[slot];
+            if (to_cpu[i]) {
+                picks[i].up = picks[donor].up;
+                picks[i].down = picks[donor].down;
+            }
+            picks[i].slot = i;
+        }
+        cpu->layer = cpu_layer;
+        cpu->count = cpu_n;
+    }
     if (stats) {
-        stats[0] += count - cold;
+        stats[0] += count - cold - cpu_n;
         stats[1] += count;
         stats[2] += (unsigned long long) cold * layout.offset[6];
     }
@@ -616,6 +716,16 @@ public:
         cap_ = std::min<uint64_t>(free - reserve_, cache_cap);
         grouped_ = enabled("MAYA_NC_EXL3_GROUPED");
         tiled_ = enabled("MAYA_NC_EXL3_TILED") && x3::prompt_wmma();
+        if (const char * f16 = std::getenv("MAYA_NC_EXL3_BLAS_F16OUT")) { blas_f16_out_ = std::atoi(f16) != 0; }
+        if (const char * tune = std::getenv("MAYA_NC_EXL3_BLAS_TUNE")) {
+            blas_tune_ = std::atoi(tune) != 0;
+            blas_tune_log_ = std::atoi(tune) > 1;
+        }
+        if (const char * rows = std::getenv("MAYA_NC_EXL3_BLAS_ROWS")) { blas_min_rows_ = std::max(0, std::atoi(rows)); }
+        if (const char * rows = std::getenv("MAYA_NC_EXL3_BLAS_CHUNK")) {
+            blas_chunk_rows_ = std::clamp(std::atoi(rows), 64, 8192);
+        }
+        if (const char * mib = std::getenv("MAYA_NC_EXL3_BLAS_MIB")) { blas_mib_ = (size_t) std::clamp(std::atoi(mib), 4, 1024); }
         if (const char * rows = std::getenv("MAYA_NC_EXL3_DENSE_TILE_ROWS")) {
             dense_tile_rows_ = std::clamp(std::atoi(rows), tile_rows, 512);
         }
@@ -656,6 +766,9 @@ public:
         wave_upload_ = enabled("MAYA_NC_EXL3_WAVE_UPLOAD");
         const char * cpu_prefill = std::getenv("MAYA_NC_EXL3_CPU_PREFILL");
         cpu_prefill_ = cpu_prefill && std::atoi(cpu_prefill) != 0 && x3cpu::exl3_cpu_vector();
+        const char * cpu_misses = std::getenv("MAYA_NC_EXL3_CPU_MISSES");
+        cpu_misses_ = cpu_misses && std::atoi(cpu_misses) != 0 && x3cpu::exl3_cpu_vector();
+        cpu_misses_all_ = cpu_misses && std::atoi(cpu_misses) == 2;
         const char * cpu_decode = std::getenv("MAYA_NC_EXL3_CPU_DECODE");
         cpu_decode_ = cpu_decode && std::atoi(cpu_decode) != 0 && x3cpu::exl3_cpu_vector();
         if (const char * limit = std::getenv("MAYA_NC_EXL3_CPU_DECODE_LIMIT")) {
@@ -675,6 +788,27 @@ public:
     ~hip_exl3() override {
         (void) cudaSetDevice(device_);
         (void) cudaStreamSynchronize(stream_);
+        if (std::getenv("MAYA_NC_VRAM_REPORT")) { report_memory(); }
+        if (cpu_worker_.joinable()) {
+            cpu_quit_ = true;
+            cpu_worker_.join();
+            std::fprintf(stderr, "EXL3 CPU misses: %llu experts on the CPU, last timed-out wait %u\n",
+                         (unsigned long long) cpu_miss_jobs_.load(),
+                         cpu_box_ && cpu_box_->error != 0xFFFFFFFFu ? cpu_box_->error : 0u);
+        }
+        if (cpu_box_) { (void) cudaFreeHost(cpu_box_); }
+        if (cpu_seq_) { (void) cudaFree(cpu_seq_); }
+        if (cpu_gpu_w_) { (void) cudaFree(cpu_gpu_w_); }
+        if (blas_) { (void) rocblas_destroy_handle(blas_); }
+        if (blas_ms_[2] > 0) {
+            std::fprintf(stderr, "EXL3 FP16 GEMM: rotate in %.1f ms, decode W' %.1f ms, GEMM %.1f ms (%.1f TFLOPS), rotate out %.1f ms\n",
+                         blas_ms_[0], blas_ms_[1], blas_ms_[2], blas_flops_ / blas_ms_[2] / 1e9, blas_ms_[3]);
+            for (const auto & [key, v] : blas_shapes_) {
+                const int n = (int) (key >> 40), k = (int) ((key >> 20) & 0xFFFFF), r = (int) (key & 0xFFFFF);
+                std::fprintf(stderr, "EXL3 FP16 GEMM shape n %d k %d rows %d: %d calls %.1f ms %.1f TFLOPS\n", n, k, r,
+                             v.second, v.first, 2.0 * n * k * r * v.second / v.first / 1e9);
+            }
+        }
 
         for (auto & bank : prefill_banks_) {
             if (bank.done) { (void) cudaEventDestroy(bank.done); }
@@ -732,9 +866,51 @@ public:
             }
         }
     }
+    // MAYA_NC_VRAM_REPORT=1: the EXL3 device's VRAM by use, at exit (every buffer at its largest).
+    void report_memory() const {
+        const double MiB = 1024.0 * 1024.0;
+        size_t slab_bytes = 0, own_bytes = 0, profiled = 0, entries = 0;
+        std::unordered_set<const device_buffer *> slabs;
+        for (const auto & w : weights_) {
+            ++entries;
+            if (w.profiled) { ++profiled; }
+            if (w.storage.slab) {
+                if (slabs.insert(w.storage.slab.get()).second) { slab_bytes += w.storage.slab->size; }
+            } else {
+                own_bytes += w.storage.size;
+            }
+        }
+        size_t tables = 0;
+        for (const auto & layer : direct_layers_) { if (layer.second) { tables += layer.second->table.size; } }
+        const size_t banks = prefill_banks_[0].storage.size + prefill_banks_[1].storage.size;
+        const struct { const char * name; size_t bytes; } rows[] = {
+            {"packed experts: profiled slabs", slab_bytes},
+            {"packed experts: loaded later", own_bytes},
+            {"decode slots (direct cache)", direct_cache_.size + direct_cache_keys_.size + direct_cache_clock_.size},
+            {"dense EXL3 weights", dense_bytes_},
+            {"prefill staging banks", banks},
+            {"prefill scratch (input/hidden/slots/latent/output/metadata)",
+             input_.size + hidden_.size + expert_slots_.size + latent_.size + output_.size + metadata_.size},
+            {"WMMA group input + tiles", group_input_.size + group_ptrs_.size + bulk_ptrs_.size + tile_input_.size + tile_bounds_.size},
+            {"projection scratch", projected_.size + decode_projected_.size},
+            {"FP16 GEMM scratch (dense prompt products)", blas_w16_.size + blas_x16_.size + blas_c16_.size},
+            {"decode staging + picks", direct_stage_.size + direct_picks_.size + direct_misses_.size + direct_stats_.size},
+            {"verify window buffers", rows_groups_.size + rows_count_.size + rows_order_.size + rows_entry_group_.size +
+                                      rows_stage_.size + rows_hidden_.size + rows_partial_.size},
+            {"mapped expert tables", tables},
+        };
+        size_t total = 0;
+        std::fprintf(stderr, "VRAM EXL3 (%zu packed matrices, %zu profiled):\n", entries, profiled);
+        for (const auto & r : rows) {
+            std::fprintf(stderr, "VRAM EXL3 %-62s %9.1f MiB\n", r.name, r.bytes / MiB);
+            total += r.bytes;
+        }
+        std::fprintf(stderr, "VRAM EXL3 %-62s %9.1f MiB\n", "total", total / MiB);
+    }
+
     const std::string & description() const override { return description_; }
     uint64_t bytes() const override {
-        return weight_bytes_ + dense_bytes_ + projected_.size + decode_projected_.size + group_input_.size + group_ptrs_.size + bulk_ptrs_.size +
+        return weight_bytes_ + dense_bytes_ + blas_w16_.size + blas_x16_.size + blas_c16_.size + projected_.size + decode_projected_.size + group_input_.size + group_ptrs_.size + bulk_ptrs_.size +
                prefill_banks_[0].storage.size + prefill_banks_[1].storage.size +
                input_.size + output_.size + tile_input_.size + tile_bounds_.size +
                latent_.size + metadata_.size + hidden_.size + expert_slots_.size +
@@ -948,21 +1124,121 @@ public:
         }
         // Otherwise the rows run one after another on the stream: a row's misses land in the decode slots, so
         // the rows after it that route to the same expert find it there and stage nothing.
+        const bool cpu = cpu_misses_ready(width, up, down, experts);
+        const int cpu_layer = cpu ? cpu_layer_index(up, down) : 0;
         for (int t = 0; t < tokens; ++t) {
             const int32_t * row_ids = ids + (size_t) t * topk;
             select_mapped_experts<<<1, 1, 0, stream_>>>(table, (uint64_t) (uintptr_t) up, row_ids, topk, picks, misses,
                                                       direct_stage_.data, layout, cache, direct_cache_slots_,
                                                       direct_cache_.data,
-                                                      reinterpret_cast<uint32_t *>(direct_cache_clock_.data), stats);
+                                                      reinterpret_cast<uint32_t *>(direct_cache_clock_.data), stats,
+                                                      cpu ? cpu_box_dev_ : nullptr, cpu_layer,
+                                                      weights + (size_t) t * topk, cpu_gpu_w_);
+            if (cpu) {
+                post_cpu_misses<<<1, 256, 0, stream_>>>(cpu_box_dev_, latent + (size_t) t * width, width, cpu_seq_);
+            }
             if (!skip_stage_) { stage_mapped_experts<<<stage_blocks_, 256, 0, stream_>>>(table, misses, layout); }
             check(cudaGetLastError(), "stage mapped experts");
             const int prior = x3::launch_errors();
             if (!x3::relu2_moe_device(picks, topk, width, up[0].n, up[0].cb, latent + (size_t) t * width,
-                                      weights + (size_t) t * topk, result + (size_t) t * width, stream_) ||
+                                      cpu ? cpu_gpu_w_ : weights + (size_t) t * topk, result + (size_t) t * width,
+                                      stream_) ||
                 x3::launch_errors() != prior) { throw error("EXL3 HIP: mapped expert launch failed"); }
+            if (cpu) {
+                add_cpu_misses<<<1, 256, 0, stream_>>>(cpu_box_dev_, result + (size_t) t * width, width, cpu_seq_);
+                check(cudaGetLastError(), "add the CPU's missed experts");
+            }
         }
         return true;
     }
+
+    // --- MAYA_NC_EXL3_CPU_MISSES (cpu_miss_box) ---
+    bool cpu_misses_ready(int width, const exl3_mat * up, const exl3_mat * down, int experts) {
+        if (!cpu_misses_ || width > kCpuMissWidth || up[0].n > kCpuMissWidth * 4) { return false; }
+        if (!x3cpu::exl3_cpu_k2_ok(up[0].k2) || !x3cpu::exl3_cpu_k2_ok(down[0].k2)) { return false; }
+        if (!cpu_box_) {
+            check(cudaHostAlloc(reinterpret_cast<void **>(&cpu_box_), sizeof(cpu_miss_box),
+                                cudaHostAllocMapped | cudaHostAllocPortable), "allocate the CPU miss box");
+            std::memset(cpu_box_, 0, sizeof(cpu_miss_box));
+            if (cpu_misses_all_) { cpu_box_->error = 0xFFFFFFFFu; }
+            check(cudaHostGetDevicePointer(reinterpret_cast<void **>(&cpu_box_dev_), cpu_box_, 0), "map the CPU miss box");
+            check(cudaMalloc(reinterpret_cast<void **>(&cpu_seq_), sizeof(unsigned)), "allocate the CPU miss counter");
+            check(cudaMemset(cpu_seq_, 0, sizeof(unsigned)), "clear the CPU miss counter");
+            check(cudaMalloc(reinterpret_cast<void **>(&cpu_gpu_w_), x3::kMaxRelu2Experts * sizeof(float)),
+                  "allocate the GPU route weights");
+            if (!cpu_pool_) { cpu_pool_ = std::make_unique<thread_pool>(std::min(8, physical_core_count())); }
+            cpu_quit_ = false;
+            cpu_worker_ = std::thread([this] { cpu_miss_loop(); });
+        }
+        (void) experts;
+        return true;
+    }
+    int cpu_layer_index(const exl3_mat * up, const exl3_mat * down) {
+        std::lock_guard<std::mutex> lock(cpu_layers_mu_);
+        for (size_t i = 0; i < cpu_layers_.size(); ++i) { if (cpu_layers_[i].first == up) { return (int) i; } }
+        cpu_layers_.emplace_back(up, down);
+        return (int) cpu_layers_.size() - 1;
+    }
+    void cpu_miss_loop() {
+        auto * box = cpu_box_;
+        unsigned seen = 0;
+        std::vector<float> hidden, outs;
+        auto last_job = std::chrono::steady_clock::now();
+        while (!cpu_quit_.load(std::memory_order_relaxed)) {
+            const unsigned v = __atomic_load_n(&box->seq, __ATOMIC_ACQUIRE);
+            if (v == seen) {
+                // (spin while decoding; past 50 ms idle, poll every 200 us)
+                if (std::chrono::steady_clock::now() - last_job > std::chrono::milliseconds(50)) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                } else {
+                    __builtin_ia32_pause();
+                }
+                continue;
+            }
+            seen = v;
+            last_job = std::chrono::steady_clock::now();
+            const int n = std::clamp(box->count, 0, kCpuMissMax);
+            std::pair<const exl3_mat *, const exl3_mat *> layer{};
+            {
+                std::lock_guard<std::mutex> lock(cpu_layers_mu_);
+                if (box->layer >= 0 && box->layer < (int) cpu_layers_.size()) { layer = cpu_layers_[box->layer]; }
+            }
+            if (n > 0 && layer.first) {
+                const int width = layer.first[0].k, ff = layer.first[0].n;
+                hidden.resize((size_t) n * ff);
+                outs.resize((size_t) n * width);
+                std::array<const exl3_mat *, kCpuMissMax> ups{}, downs{};
+                std::array<const float *, kCpuMissMax> xin{}, hin{};
+                std::array<float *, kCpuMissMax> hout{}, yout{};
+                for (int j = 0; j < n; ++j) {
+                    const int e = box->expert[j];
+                    ups[j] = &layer.first[e];
+                    downs[j] = &layer.second[e];
+                    xin[j] = box->x;
+                    hin[j] = hout[j] = hidden.data() + (size_t) j * ff;
+                    yout[j] = outs.data() + (size_t) j * width;
+                }
+                cpu_single_batch(ups.data(), xin.data(), hout.data(), n, *cpu_pool_, true);
+                cpu_single_batch(downs.data(), hin.data(), yout.data(), n, *cpu_pool_, false);
+                for (int i = 0; i < width; ++i) {
+                    float sum = 0.0f;
+                    for (int j = 0; j < n; ++j) { sum += box->weight[j] * outs[(size_t) j * width + i]; }
+                    box->out[i] = sum;
+                }
+                cpu_miss_jobs_ += (unsigned long long) n;
+            }
+            __atomic_store_n(&box->done, v, __ATOMIC_RELEASE);
+        }
+    }
+    bool cpu_misses_ = false, cpu_misses_all_ = false;
+    cpu_miss_box * cpu_box_ = nullptr, * cpu_box_dev_ = nullptr;
+    unsigned * cpu_seq_ = nullptr;
+    float * cpu_gpu_w_ = nullptr;
+    std::thread cpu_worker_;
+    std::atomic<bool> cpu_quit_{false};
+    std::mutex cpu_layers_mu_;
+    std::vector<std::pair<const exl3_mat *, const exl3_mat *>> cpu_layers_;
+    std::atomic<unsigned long long> cpu_miss_jobs_{0};
 
     size_t warm_experts(const std::vector<exl3_ranked_expert> & ranked) override {
         size_t free = 0, total = 0;
@@ -1218,19 +1494,23 @@ public:
 
         const int cols = x3::mv_cols(mat);
         if (cols <= 0) { throw error("EXL3 HIP: unsupported matrix shape"); }
-        const bool tiled = tiled_ && tokens >= tile_min && m.n <= 32768;
-        const int run = std::min(tokens, tiled ? dense_tile_rows_ : cols);
+        const bool blas = blas_min_rows_ > 0 && tokens >= blas_min_rows_ && blas_ready();
+        const bool tiled = !blas && tiled_ && tokens >= tile_min && m.n <= 32768;
+        const int run = std::min(tokens, blas ? blas_chunk_rows_ : tiled ? dense_tile_rows_ : cols);
         if (tiled) { prepare_tiles(m.k, run); }
         auto & projection = tokens == 1 ? decode_projected_ : projected_;
         if (perm) { grow(projection, (size_t) run * m.n * sizeof(float)); }
         for (int t = 0; t < tokens; ) {
-            const bool use_tiles = tiled && tokens - t >= tile_min;
-            const int rows = std::min(tokens - t, use_tiles ? dense_tile_rows_ : cols);
+            const bool use_blas = blas && tokens - t >= blas_min_rows_;
+            const bool use_tiles = !use_blas && tiled && tokens - t >= tile_min;
+            const int rows = std::min(tokens - t, use_blas ? blas_chunk_rows_ : use_tiles ? dense_tile_rows_ : cols);
             const float * in = x + (size_t) t * xs;
             float * dst = y + (size_t) t * ys;
             float * out = perm ? reinterpret_cast<float *>(projection.data) : dst;
             const int os = perm ? m.n : ys;
-            if (use_tiles) {
+            if (use_blas) {
+                blas_rows(mat, in, xs, rows, out, os);
+            } else if (use_tiles) {
                 launch_tiled(mat, in, out, rows, xs, os);
             } else {
                 auto job = make_job(mat, in, out, rows);
@@ -1867,6 +2147,17 @@ private:
     bool homogeneous_wmma_ = false, sort_wmma_rows_ = false;
     int bulk_min_rows_ = 16, bulk_max_rows_ = tile_rows;
     int dense_tile_rows_ = tile_rows;
+    rocblas_handle blas_ = nullptr;
+    bool blas_tune_ = true, blas_tune_log_ = false;
+    std::map<std::array<int, 5>, int> blas_pick_;
+    bool blas_failed_ = false;
+    int blas_min_rows_ = 0, blas_chunk_rows_ = 1024;
+    size_t blas_mib_ = 32;
+    device_buffer blas_w16_, blas_x16_, blas_c16_;
+    bool blas_f16_out_ = true;
+    cudaEvent_t blas_ev_[3] = {};
+    double blas_ms_[4] = {}, blas_flops_ = 0;
+    std::unordered_map<uint64_t, std::pair<double, int>> blas_shapes_;
     static int grid(int n) { return (n + block_size - 1) / block_size; }
     static size_t packed_bytes(const exl3_mat & m) {
         return x3::trellis_bytes_k2(m.k, m.n, m.k2) + (size_t) (m.k + m.n) * sizeof(uint16_t);
@@ -2001,6 +2292,183 @@ private:
         grow(tile_input_, (size_t) rows * width * sizeof(uint16_t));
         grow(tile_bounds_, 2 * sizeof(int32_t));
     }
+    // The FP16 GEMM path for a dense product of many rows (MAYA_NC_EXL3_BLAS_ROWS=64: from 64 rows; default off - on a 1000-token prompt it saved
+    // ~20-60 ms of ~1.1 s, inside the noise, the prompt being bound by its MoE): W' decoded
+    // once per column piece into blas_w16_ (MAYA_NC_EXL3_BLAS_MIB, default 32), the rows rotated by suh, one rocBLAS
+    // GEMM (F32 accumulate, FP16 out unless MAYA_NC_EXL3_BLAS_F16OUT=0; its kernel timed per shape unless
+    // MAYA_NC_EXL3_BLAS_TUNE=0, 2 logs them), the output rotated by svh (x W = H(H(x * suh) W') * svh). The tiled matrix-core kernels
+    // decode every weight tile again for each 16-row block - ~63 times a 1000-token chunk for the 7-bit dense weights.
+    // Tuned picks persist in MAYA_NC_EXL3_BLAS_TUNE_FILE (default ~/.cache/maya/nc-exl3-rocblas.txt), one
+    // "rocBLAS-version arch n k bucket ldc c16 solution" a line; lines of another version or GPU are skipped.
+    std::string blas_file_, blas_tag_;
+    void load_blas_picks() {
+        char version[256] = {};
+        rocblas_get_version_string(version, sizeof(version));
+        cudaDeviceProp prop{};
+        cudaGetDeviceProperties(&prop, device_);
+        std::string arch = prop.gcnArchName;
+        arch = arch.substr(0, arch.find(':'));
+        std::string v = version;
+        for (char & c : v) { if (c == ' ') { c = '_'; } }
+        blas_tag_ = v + " " + arch;
+        if (const char * f = std::getenv("MAYA_NC_EXL3_BLAS_TUNE_FILE")) {
+            blas_file_ = f;
+        } else if (const char * home = std::getenv("HOME")) {
+            blas_file_ = std::string(home) + "/.cache/maya/nc-exl3-rocblas.txt";
+        }
+        if (blas_file_.empty()) { return; }
+        FILE * fp = std::fopen(blas_file_.c_str(), "r");
+        if (!fp) { return; }
+        char tag_v[256], tag_a[64];
+        int n, k, b, ld, c16, sol;
+        while (std::fscanf(fp, "%255s %63s %d %d %d %d %d %d", tag_v, tag_a, &n, &k, &b, &ld, &c16, &sol) == 8) {
+            if (std::string(tag_v) + " " + tag_a == blas_tag_) { blas_pick_[{n, k, b, ld, c16}] = sol; }
+        }
+        std::fclose(fp);
+    }
+    void save_blas_pick(const std::array<int, 5> & key, int sol) {
+        if (blas_file_.empty()) { return; }
+        const auto slash = blas_file_.rfind('/');
+        if (slash != std::string::npos) {
+            const std::string dir = blas_file_.substr(0, slash);
+            std::string mk = "mkdir -p '" + dir + "'";
+            if (std::system(mk.c_str()) != 0) { return; }
+        }
+        if (FILE * fp = std::fopen(blas_file_.c_str(), "a")) {
+            std::fprintf(fp, "%s %d %d %d %d %d %d\n", blas_tag_.c_str(), key[0], key[1], key[2], key[3], key[4], sol);
+            std::fclose(fp);
+        }
+    }
+    bool blas_ready() {
+        if (blas_failed_) { return false; }
+        if (!blas_) {
+            if (rocblas_create_handle(&blas_) != rocblas_status_success) {
+                blas_failed_ = true;
+                blas_ = nullptr;
+                std::fprintf(stderr, "EXL3 HIP: rocBLAS unavailable, dense prompt products stay on the tiled kernels\n");
+                return false;
+            }
+        }
+        if (rocblas_set_stream(blas_, stream_) != rocblas_status_success) { blas_failed_ = true; return false; }
+        if (blas_tag_.empty()) { load_blas_picks(); }
+        return true;
+    }
+    // y16 [rows][n] = W' x: rocBLAS FP16 GEMM (F32 accumulate) with the kernel timed fastest for this shape and row
+    // bucket (the default pick on gfx1100 runs 20-50 TFLOPS on these shapes, the fastest of its ~157 near 95).
+    rocblas_status gemm16(int n, int rows, int k, const uint16_t * w, const uint16_t * x, void * c, bool c16, int ldc) {
+        const float one = 1.0f, zero = 0.0f;
+        const auto ct = c16 ? rocblas_datatype_f16_r : rocblas_datatype_f32_r;
+        auto call = [&](rocblas_gemm_algo algo, int sol) {
+            return rocblas_gemm_ex(blas_, rocblas_operation_transpose, rocblas_operation_none, n, rows, k, &one, w,
+                                   rocblas_datatype_f16_r, k, x, rocblas_datatype_f16_r, k, &zero, c, ct, ldc, c, ct, ldc,
+                                   rocblas_datatype_f32_r, algo, sol, rocblas_gemm_flags_none);
+        };
+        if (!blas_tune_) { return call(rocblas_gemm_algo_standard, 0); }
+        const int bucket = rows <= 128 ? 128 : rows <= 256 ? 256 : rows <= 512 ? 512 : rows <= 1024 ? 1024 : 4096;
+        const std::array<int, 5> key{n, k, bucket, ldc, c16 ? 1 : 0};
+        auto it = blas_pick_.find(key);
+        if (it == blas_pick_.end()) {
+            int best = 0;
+            rocblas_int count = 0;
+            auto solutions = [&](rocblas_int * list) {
+                return rocblas_gemm_ex_get_solutions(blas_, rocblas_operation_transpose, rocblas_operation_none, n, rows,
+                                                     k, &one, w, rocblas_datatype_f16_r, k, x, rocblas_datatype_f16_r, k,
+                                                     &zero, c, ct, ldc, c, ct, ldc, rocblas_datatype_f32_r,
+                                                     rocblas_gemm_algo_solution_index, rocblas_gemm_flags_none, list,
+                                                     &count);
+            };
+            if (solutions(nullptr) == rocblas_status_success && count > 0) {
+                std::vector<rocblas_int> list((size_t) count);
+                if (solutions(list.data()) == rocblas_status_success) {
+                    cudaEvent_t e0, e1;
+                    cudaEventCreate(&e0);
+                    cudaEventCreate(&e1);
+                    auto time = [&](int sol) {
+                        if (call(rocblas_gemm_algo_solution_index, sol) != rocblas_status_success) { return 1e30f; }
+                        cudaEventRecord(e0, stream_);
+                        for (int i = 0; i < 3; ++i) { call(rocblas_gemm_algo_solution_index, sol); }
+                        cudaEventRecord(e1, stream_);
+                        cudaEventSynchronize(e1);
+                        float ms = 0;
+                        cudaEventElapsedTime(&ms, e0, e1);
+                        return ms;
+                    };
+                    float best_ms = time(0);
+                    for (const int sol : list) {
+                        const float ms = time(sol);
+                        if (ms < best_ms) { best_ms = ms; best = sol; }
+                    }
+                    cudaEventDestroy(e0);
+                    cudaEventDestroy(e1);
+                    if (blas_tune_log_) {
+                        std::fprintf(stderr, "EXL3 FP16 GEMM tuned n %d k %d rows %d (bucket %d): %d kernels, %.1f TFLOPS\n",
+                                     n, k, rows, bucket, (int) count, 2.0 * n * k * rows * 3 / best_ms / 1e9);
+                    }
+                }
+            }
+            it = blas_pick_.emplace(key, best).first;
+            save_blas_pick(key, best);
+        }
+        if (it->second != 0) {
+            const rocblas_status st = call(rocblas_gemm_algo_solution_index, it->second);
+            if (st == rocblas_status_success) { return st; }
+            it->second = 0;
+        }
+        return call(rocblas_gemm_algo_standard, 0);
+    }
+    void blas_rows(const x3::Mat & m, const float * x, int xs, int rows, float * y, int ys) {
+        const size_t w_cap = blas_mib_ << 20;
+        grow(blas_w16_, std::min(w_cap, (size_t) m.k * m.n * sizeof(uint16_t)));
+        grow(blas_x16_, (size_t) rows * m.k * sizeof(uint16_t));
+        auto * w16 = reinterpret_cast<uint16_t *>(blas_w16_.data);
+        auto * x16 = reinterpret_cast<uint16_t *>(blas_x16_.data);
+        const int piece = (int) std::min<size_t>((size_t) m.n, blas_w16_.size / sizeof(uint16_t) / (size_t) m.k / 128 * 128);
+        if (piece < 128) { throw error("EXL3 HIP: FP16 GEMM scratch too small"); }
+        static const bool prof = std::getenv("MAYA_NC_EXL3_BLAS_PROF") != nullptr;
+        auto mark = [&](int i) { if (prof) { cudaEventRecord(blas_ev_[i], stream_); } };
+        auto add = [&](int a, int b, int slot) {
+            if (!prof) { return; }
+            cudaEventSynchronize(blas_ev_[b]);
+            float ms = 0; cudaEventElapsedTime(&ms, blas_ev_[a], blas_ev_[b]); blas_ms_[slot] += ms;
+        };
+        if (prof && !blas_ev_[0]) { for (auto & e : blas_ev_) { cudaEventCreate(&e); } }
+        mark(0);
+        x3::rows_rot_f16(x, xs ? xs : m.k, nullptr, rows, m.k, m.suh, x16, stream_);
+        mark(1); add(0, 1, 0);
+        for (int c0 = 0; c0 < m.n; c0 += piece) {
+            const int nc = std::min(piece, m.n - c0);
+            const x3::Mat v = nc == m.n ? m : x3::view(m, c0, nc);
+            mark(0);
+            x3::reconstruct_inner_rows(v, w16, stream_);
+            mark(1); add(0, 1, 1);
+            float * out = y + c0;
+            const int ldy = ys ? ys : m.n;
+            rocblas_status st;
+            if (blas_f16_out_) {
+                grow(blas_c16_, (size_t) rows * nc * sizeof(uint16_t));
+                auto * c16 = reinterpret_cast<uint16_t *>(blas_c16_.data);
+                st = gemm16(nc, rows, m.k, w16, x16, c16, true, nc);
+                if (st == rocblas_status_success) {
+                    const size_t total = (size_t) rows * nc;
+                    half_rows_to_float<<<(unsigned) ((total + 255) / 256), 256, 0, stream_>>>(c16, nc, rows, out, ldy);
+                }
+            } else {
+                st = gemm16(nc, rows, m.k, w16, x16, out, false, ldy);
+            }
+            if (st != rocblas_status_success) { throw error("EXL3 HIP: rocBLAS GEMM failed"); }
+            mark(2); add(1, 2, 2);
+            if (prof) {
+                float ms = 0; cudaEventElapsedTime(&ms, blas_ev_[1], blas_ev_[2]);
+                auto & sh = blas_shapes_[((uint64_t) nc << 40) | ((uint64_t) m.k << 20) | (uint64_t) rows];
+                sh.first += ms; sh.second += 1;
+            }
+            x3::rows_rot_out(out, ldy, rows, nc, v.svh, stream_);
+            mark(0); add(2, 0, 3);
+            if (prof) { blas_flops_ += 2.0 * nc * rows * m.k; }
+        }
+        check(cudaGetLastError(), "EXL3 FP16 GEMM product");
+    }
+
     void launch_tiled(const x3::Mat & m, const float * x, float * y, int rows, int xs = 0, int ys = 0) {
         x3::SetArgs a;
         a.wbase = reinterpret_cast<const uint8_t *>(m.trellis);
