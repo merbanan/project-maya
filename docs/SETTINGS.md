@@ -3490,3 +3490,23 @@ and `MAYA_NC_EXL3_BULK_WMMA=1` groups more resident prompt experts per launch.
 `MAYA_NC_EXL3_REUSE=0` disable the relevant kernel or cache choices.
 `MAYA_NC_EXL3_REF=1` selects the HIP-accelerated reference scheduler for
 comparisons.
+
+Set `MAYA_NC_EXL3_MAPPED_PREFILL=1` to let HIP stage cold prompt experts
+directly from the checkpoint mappings. `MAYA_NC_EXL3_COLD_BULK=1` also
+groups compatible staged experts for WMMA when bulk WMMA is enabled.
+`MAYA_NC_EXL3_DENSE_TILE_ROWS` sets the dense projection tile size
+between 64 and 512 rows (64 by default).
+
+Set `MAYA_NC_EXL3_MAPPED_DECODE=1` to keep single-token expert selection and
+cold weight staging on the GPU. `MAYA_NC_EXL3_MAPPED_CACHE_SLOTS` reserves
+additional GPU storage for cold expert pairs. It accepts 0 to 1024 slots
+in multiples of four and defaults to 0. `MAYA_NC_GRAPH=1` enables HIP graph
+replay for eligible mapped decode calls. The engine reports when capture
+succeeds.
+
+Both mapped paths register the safetensors shards in place and can pin
+roughly the checkpoint size in system RAM. The six-shard Nano Preview
+export requires about 38 GiB of pinnable host memory. The engine falls
+back to staged transfers if registration fails. The decode miss cache
+uses additional VRAM beyond `--expert-cache`. Measure its headroom with
+both code and prose before using a larger cache.
