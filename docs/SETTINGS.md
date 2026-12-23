@@ -3566,7 +3566,6 @@ configuration serves both long prompts and fast answers; `MAYA_NC_WS_LEND=0` tur
 the CPU and one expert's upload, and `MAYA_NC_EXL3_SPLIT_THREADS` the CPU threads (all physical cores).
 `MAYA_NC_EXL3_I8_MIN_ROWS=64` (0: off) runs a prompt's experts with 64 to `MAYA_NC_EXL3_I8_MAX_ROWS` (1024) rows in
 groups on the INT8 tensor cores: weights and activations are rounded to 8 bits, so results differ slightly from FP16.
-`MAYA_NC_MTP_KV_ONLY=0` runs the MTP block's experts for every prompt token although only its KV rows are kept.
 `MAYA_Q4_SNAPSHOT_EVERY` defaults to 4096 or the prompt step, whichever is larger: a restore point ends a step.
 `MAYA_EXL3_MV_FIXED=0` turns off the decode kernels built for 2, 3 and 4 rows.
 

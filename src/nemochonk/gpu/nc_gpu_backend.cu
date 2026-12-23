@@ -36392,23 +36392,6 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
         launch_gemm(w, mtp_layer_.nextn_eh_proj, w.qkv, (int) (2 * E_), w.final_mixed, (int) E_, T, false, st0);
         launch_rmsnorm(w.final_mixed, mtp_layer_.attn_norm, w.x, (int) E_, T, st0);
-        // A prompt keeps only this block's KV rows: its experts' output would be thrown away. The EXL3 cache still
-        // sees the last rows' experts, which the drafts after the prompt are likely to use.
-        const bool kv_only = !want_h_out && !want_logits && mtp_layer_.ffn == ffn_kind::moe && !mtp_layer_.has_helper &&
-                             !mtp_layer_.has_rhelper && env_flag("MAYA_NC_MTP_KV_ONLY") != 0;
-        if (kv_only) {
-            const int warm = exl3_ ? std::min(T, 256) : 0;
-            const size_t at = (size_t) (T - warm) * E_;
-            if (warm) { launch_rmsnorm(w.final_mixed + at, mtp_layer_.ffn_pre_exp_norm, w.shortcut, (int) E_, warm, st0); }
-            run_sparse_kv(mtp_layer_, st.mtp_kv, w, st.mtp_kv.n, T, st0, false, false, st.kv_mode);
-            if (warm) {
-                add_kernel<<<grid_for(warm * (int) E_, 256), 256, 0, st0>>>(w.final_mixed + at, w.mixer + at, warm * (int) E_);
-                launch_rmsnorm(w.final_mixed + at, mtp_layer_.ffn_norm, w.ffn_in, (int) E_, warm, st0);
-                run_moe(mtp_layer_, w, warm, st0);
-            }
-            NCCK(cudaGetLastError());
-            return;
-        }
         int helper_slot = -1;
         int rhelper_slot = -1;
         uint64_t rhelper_seq = 0;
