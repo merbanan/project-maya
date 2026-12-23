@@ -285,12 +285,86 @@ __device__ __forceinline__ float dot4_acc(float a, const float* v, float x0, flo
     return __fadd_rn(a, __fmaf_rn(v[3], x3, __fmaf_rn(v[2], x2, __fmaf_rn(v[1], x1, __fmul_rn(v[0], x0)))));
 }
 
+// Turing's tensor cores (sm_75; Volta has no mma.m16n8k8, and from sm_80 on exl3.cu's kernels run): a lane's 8 weights
+// of a tile are, as decoded, the A fragments of two mma.m16n8k8 - the tile's 16 columns by its rows 0..7 and 8..15 -
+// and the activations are B's 8 columns.  The decoded FP16 weights go in as they are (no conversion to F32, no
+// multiply-add an activation on the CUDA cores), F32 accumulation.  An activation's sums do not depend on the others,
+// so block_gemv and block_gemv_n still give it the same bits; against the CUDA-core sums only the order of the
+// additions differs.  Build with -DEXL3_LEGACY_NO_TC for those.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && !defined(EXL3_LEGACY_NO_TC)
+#define EXL3_TC75 1
+__device__ __forceinline__ uint32_t h2_bits(__half2 h) { return *reinterpret_cast<const uint32_t*>(&h); }
+__device__ __forceinline__ void mma_k8(float (&c)[4], __half2 a0, __half2 a1, __half2 b) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(h2_bits(a0)), "r"(h2_bits(a1)), "r"(h2_bits(b)));
+}
+// block_gemv_n's result for nc <= 8 activations: outc[c * 128 + i] (outc may be red when nc is 1)
+template <int K2, int cb>
+__device__ void block_gemv_tc(const uint32_t* __restrict__ tr, int ld, int tc0, int ks0, int ks1, const __half* xs,
+                              int nc, uint32_t* stage, float* red, float* outc, int pitch) {
+    constexpr int W = 4 * K2, TW = 8 * W;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    uint32_t* st = stage + warp * TW;
+    float acc[8][4];
+#pragma unroll
+    for (int t = 0; t < 8; ++t)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[t][i] = 0.0f;
+    const int col = lane >> 2, kk = (lane & 3) * 2;
+    const bool have = col < nc;
+    const __half* xc = xs + (have ? col * pitch : 0) + kk;
+    for (int ks = ks0 + warp; ks < ks1; ks += kWarps) {
+        const uint32_t* src = tr + ((size_t) ks * ld + tc0) * W;
+        __syncwarp();
+#pragma unroll
+        for (int i = lane; i < TW; i += 32) st[i] = src[i];
+        __syncwarp();
+        __half2 b0 = __half2half2(__ushort_as_half(0)), b1 = b0;
+        if (have) {
+            b0 = *(const __half2*) (xc + (ks - ks0) * 16);
+            b1 = *(const __half2*) (xc + (ks - ks0) * 16 + 8);
+        }
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            uint32_t s[8];
+            if constexpr ((K2 & 1) != 0) states8_half<K2>(st + t * W, lane, s);
+            else states8_int<K2 / 2>(st + t * W, lane, s);
+            __half2 h[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) h[j] = decode2h<cb>(s[2 * j] & 0xffffu, s[2 * j + 1] & 0xffffu);
+            mma_k8(acc[t], h[0], h[2], b0);
+            mma_k8(acc[t], h[1], h[3], b1);
+        }
+    }
+    for (int c = 0; c < nc; ++c) {
+        if ((lane & 3) == (c >> 1))
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                red[warp * kCols + t * 16 + col] = acc[t][c & 1];
+                red[warp * kCols + t * 16 + 8 + col] = acc[t][2 + (c & 1)];
+            }
+        __syncthreads();
+        if (threadIdx.x < kCols) {
+            float s = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) s += red[w * kCols + threadIdx.x];
+            outc[c * kCols + threadIdx.x] = s;
+        }
+        __syncthreads();
+    }
+}
+#endif
+
 // red[c] (c < 128) = sum over the 16-row slices [ks0, ks1) of x' . W'[:, tc0 * 16 + c], x' = xs from slice ks0 on.
 // tr: the matrix's first tile, ld tiles per slice row.  stage: kWarps * 32 K2 words, red: kWarps * 128 floats.
 // Ends with a __syncthreads (red[0..127] complete).
 template <int K2, int cb, bool F32>
 __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int ks0, int ks1, const __half* xs,
                            uint32_t* stage, float* red) {
+#if defined(EXL3_TC75)
+    block_gemv_tc<K2, cb>(tr, ld, tc0, ks0, ks1, xs, 1, stage, red, red, 0);
+#else
     constexpr int W = 4 * K2, TW = 8 * W;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     uint32_t* st = stage + warp * TW;
@@ -337,6 +411,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
         red[threadIdx.x] = s;
     }
     __syncthreads();
+#endif
 }
 
 // block_gemv for nc activations at once (nc <= kNC; activation c's rotated slice at xs + c * kMaxKR): each lane decodes
@@ -348,8 +423,11 @@ constexpr int kNC = 4;
 template <int K2, int cb, bool F32, int NCF = 0>
 __device__ void block_gemv_n(const uint32_t* __restrict__ tr, int ld, int tc0, int ks0, int ks1, const __half* xs,
                              int nc_run, uint32_t* stage, float* red, float* outc, int pitch = kMaxKR) {
-    constexpr int NM = NCF > 0 ? NCF : kNC;
     const int nc = NCF > 0 ? NCF : nc_run;
+#if defined(EXL3_TC75)
+    block_gemv_tc<K2, cb>(tr, ld, tc0, ks0, ks1, xs, nc, stage, red, outc, pitch);
+#else
+    constexpr int NM = NCF > 0 ? NCF : kNC;
     constexpr int W = 4 * K2, TW = 8 * W;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     uint32_t* st = stage + warp * TW;
@@ -414,6 +492,7 @@ __device__ void block_gemv_n(const uint32_t* __restrict__ tr, int ld, int tc0, i
         }
         __syncthreads();
     }
+#endif
 }
 
 // one warp: y[c] = alpha * (H(red) * svh)[c] + bias[c] for the block's 128 outputs
