@@ -40,6 +40,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #if !defined(MAYA_USE_HIP)
 namespace maya::kernels::exl3::legacy {   // exl3_legacy.cu: v1.1.8's decode kernels
@@ -50,6 +51,8 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s);
 void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
 bool win_experts(const WinArgs& a, cudaStream_t s);
+bool relu2_rows(const Relu2Pick* picks, const int* row, int count, int first, int n, int rows, int topk, const float* x,
+                const float* weights, float* out, bool reduce, const float* ext, int n_ext, cudaStream_t s);
 void decode_table(int cb, bool f32, float* d_out, cudaStream_t s);
 }  // namespace maya::kernels::exl3::legacy
 #define EXL3_LEGACY(call) \
@@ -1850,7 +1853,6 @@ __device__ __forceinline__ void mix_gemv(int k2, const uint32_t* tr, int ld, int
     }
 }
 
-#if defined(MAYA_USE_HIP)
 struct Relu2Plan {
     Relu2Pick picks[kMaxRelu2Experts];
     const Relu2Pick* device_picks;
@@ -1925,7 +1927,6 @@ __global__ void relu2_moe_reduce(Relu2Plan p) {
         p.out[col + threadIdx.x] = sum;
     }
 }
-#endif
 
 // moe_gate_up_kernel, each expert at its class's K
 template <int cb>
@@ -2331,6 +2332,28 @@ __global__ void __launch_bounds__(kThreads) rows_rot_swiglu_rot_f16_kernel(
         h[i] = (g / (1.0f + expf(-g))) * u;
     }
     chunk_store(h, sud, lane, reinterpret_cast<__half*>(h16) + (size_t) r * nff + b * kCols);
+}
+// ... fused rows_rot_out(up) + clamped squared ReLU + rows_rot_f16(down) in one pass
+__global__ void __launch_bounds__(kThreads) rows_rot_relu2_rot_f16_kernel(
+    const float* __restrict__ h, int nrows, int nff, const uint16_t* __restrict__ sv_u,
+    const uint16_t* __restrict__ su_d, float clamp, uint16_t* __restrict__ h16) {
+    const int lane = threadIdx.x & 31, nb = nff / kCols;
+    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (w >= nrows * nb) return;
+    const int r = w / nb, b = w % nb;
+    const int base = b * kCols + lane * 4;
+    const float4 f = *reinterpret_cast<const float4*>(h + (size_t) r * nff + base);
+    float v[4] = {f.x, f.y, f.z, f.w}, sv[4], su[4];
+    had128(v, lane);
+    load_h16_4(sv_u + base, sv);
+    load_h16_4(su_d + base, su);
+    const float inv = 1.0f / clamp;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float a = fmaxf(0.0f, clamp * tanhf(__fmul_rn(v[i], sv[i]) * inv));
+        v[i] = a * a;
+    }
+    chunk_store(v, su, lane, reinterpret_cast<__half*>(h16) + (size_t) r * nff + b * kCols);
 }
 // ... and its output rotation in place (block_out's arithmetic)
 __global__ void __launch_bounds__(kThreads) rows_rot_out_kernel(float* y, int ldy, int nrows, int ncols,
@@ -4308,6 +4331,210 @@ template <int K2, int cb> struct RunInner {
     }
 };
 
+
+#if !defined(MAYA_USE_HIP)
+// ---------------------------------------------------------------- many experts a launch, INT8 tensor cores (i8_experts)
+// W' and the rotated activations as INT8: W' is codebook 2's 1021 even levels of [-3.4531, 3.4496], one scale for all
+// of them; an activation row has its own scale, its largest magnitude.  The rotations spread both over 128 values, so
+// neither has the outliers that would waste the 8 bits.
+constexpr float kI8Weight = 127.0f / 3.453125f;
+struct I8Tile { int job, row, col; };      // row: of the group
+struct I8Job { Mat m[2]; int row, rows; }; // up, down; its rows of the group
+
+template <int K2, int cb>
+__global__ void __launch_bounds__(kThreads) i8_weights_kernel(const I8Job* __restrict__ jobs, int8_t* __restrict__ dst) {
+    constexpr int W = 4 * K2, P = kCols + 8;
+    __shared__ __align__(16) __half tile[kCols * P];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const I8Job& j = jobs[blockIdx.y];
+    const int per = j.m[0].k / kCols * (j.m[0].n / kCols), part = (int) blockIdx.x >= per;   // (both halves k x n / 128^2)
+    const Mat& m = j.m[part];
+    const int at = blockIdx.x - part * per, nb = at % (m.n / kCols), kb = at / (m.n / kCols), k = m.k;
+    const int ld = m.ld > 0 ? m.ld : m.n / 16;
+    dst += (2 * (size_t) blockIdx.y + part) * m.k * m.n;
+    for (int ks = warp; ks < 8; ks += kWarps) {
+        const uint32_t* src = m.trellis + ((size_t) (kb * 8 + ks) * ld + nb * 8) * W;
+        const int r = ks * 16 + 2 * t;
+#pragma unroll
+        for (int tc = 0; tc < 8; ++tc) {
+            uint32_t f[4];
+            if constexpr (kReconShfl<K2>) {
+                uint32_t w[Words<K2>::R];
+                recon_load_tile<K2>(src + tc * W, lane, w);
+                recon_decode_shfl<K2, cb>(w, lane, f);
+            } else {
+                frag8<K2, cb>(src + tc * W, lane, f);
+            }
+            const int c = tc * 16 + g;
+            *reinterpret_cast<uint32_t*>(&tile[c * P + r]) = f[0];
+            *reinterpret_cast<uint32_t*>(&tile[c * P + r + 8]) = f[1];
+            *reinterpret_cast<uint32_t*>(&tile[(c + 8) * P + r]) = f[2];
+            *reinterpret_cast<uint32_t*>(&tile[(c + 8) * P + r + 8]) = f[3];
+        }
+    }
+    __syncthreads();
+    for (int c = warp; c < kCols; c += kWarps) {
+        const __half2* h = reinterpret_cast<const __half2*>(&tile[c * P + lane * 4]);
+        const float2 a = __half22float2(h[0]), b = __half22float2(h[1]);
+        const auto q = [](float v) { return (unsigned) (__float2int_rn(v * kI8Weight) & 255); };
+        *reinterpret_cast<uint32_t*>(dst + (size_t) (nb * kCols + c) * k + kb * kCols + lane * 4) =
+            q(a.x) | q(a.y) << 8 | q(b.x) << 16 | q(b.y) << 24;
+    }
+}
+template <int K2, int cb> struct RunI8Weights {
+    static void run(const I8Job* jobs, int count, int blocks, int8_t* dst, cudaStream_t s) {
+        i8_weights_kernel<K2, cb><<<dim3((unsigned) blocks, (unsigned) count), kThreads, 0, s>>>(jobs, dst);
+    }
+};
+
+// the chunk's rotated values out, its largest magnitude into the row's scale (a bit pattern: positive floats sort as ints)
+__device__ __forceinline__ void i8_chunk_out(float (&v)[4], const float (&sc)[4], int lane, __half* dst, unsigned* top) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= sc[i];
+    had128(v, lane);
+    __half2* d = reinterpret_cast<__half2*>(dst + lane * 4);
+    d[0] = __floats2half2_rn(v[0], v[1]);
+    d[1] = __floats2half2_rn(v[2], v[3]);
+    float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int b = 16; b > 0; b >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, b));
+    if (lane == 0) atomicMax(top, __float_as_uint(m));
+}
+__global__ void __launch_bounds__(kThreads) i8_rot_in_kernel(const float* __restrict__ x, int ldx, const int* __restrict__ idx,
+                                                             const I8Job* __restrict__ jobs, const int* __restrict__ job_of,
+                                                             int nrows, int ncols, uint16_t* out, unsigned* top) {
+    const int lane = threadIdx.x & 31, nb = ncols / kCols;
+    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (w >= nrows * nb) return;
+    const int r = w / nb, b = w % nb;
+    Xin xin;
+    xin.f = x + (size_t) idx[r] * ldx;
+    float v[4], sc[4];
+    chunk_load(xin, jobs[job_of[r]].m[0].suh, b * kCols, lane, v, sc);
+    i8_chunk_out(v, sc, lane, reinterpret_cast<__half*>(out) + (size_t) r * ncols + b * kCols, top + r);
+}
+__global__ void __launch_bounds__(kThreads) i8_relu2_kernel(const float* __restrict__ h, const I8Job* __restrict__ jobs,
+                                                            const int* __restrict__ job_of, int nrows, int nff, float clamp,
+                                                            uint16_t* __restrict__ out, unsigned* top) {
+    const int lane = threadIdx.x & 31, nb = nff / kCols;
+    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (w >= nrows * nb) return;
+    const int r = w / nb, b = w % nb, base = b * kCols + lane * 4;
+    const I8Job& j = jobs[job_of[r]];
+    const float4 f = *reinterpret_cast<const float4*>(h + (size_t) r * nff + base);
+    float v[4] = {f.x, f.y, f.z, f.w}, sv[4], su[4];
+    had128(v, lane);
+    load_h16_4(j.m[0].svh + base, sv);
+    load_h16_4(j.m[1].suh + base, su);
+    const float inv = 1.0f / clamp;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float a = fmaxf(0.0f, clamp * tanhf(__fmul_rn(v[i], sv[i]) * inv));
+        v[i] = a * a;
+    }
+    i8_chunk_out(v, su, lane, reinterpret_cast<__half*>(out) + (size_t) r * nff + b * kCols, top + r);
+}
+__global__ void __launch_bounds__(kThreads) i8_rot_out_kernel(float* y, const I8Job* __restrict__ jobs, const int* __restrict__ job_of,
+                                                              int nrows, int ncols) {
+    const int lane = threadIdx.x & 31, nb = ncols / kCols;
+    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (w >= nrows * nb) return;
+    const int r = w / nb, b = w % nb, base = b * kCols + lane * 4;
+    float* p = y + (size_t) r * ncols + base;
+    float v[4] = {p[0], p[1], p[2], p[3]}, sv[4];
+    had128(v, lane);
+    load_h16_4(jobs[job_of[r]].m[1].svh + base, sv);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) p[i] = v[i] * sv[i];
+}
+
+// y[r][c] = sum x[r][i] W'[c][i]: a block is one tile of one expert, 32 AM rows by 256 columns; 64 inputs a step, the
+// next step's loads in flight while this one multiplies
+template <int AM>
+__global__ void __launch_bounds__(256) i8_product_kernel(const I8Tile* __restrict__ tiles, const I8Job* __restrict__ jobs,
+                                                         const uint16_t* __restrict__ x, const float* __restrict__ top,
+                                                         const int8_t* __restrict__ weights, float* __restrict__ y, int part,
+                                                         int n, int k) {
+    namespace wm = nvcuda::wmma;
+    constexpr int BM = 4, KC = 64, R = 2 * AM * 16, C = 4 * BM * 16, Q = KC / 16;
+    constexpr int NA = R * KC / 16 / 256, NB = C * KC / 16 / 256;
+    __shared__ __align__(32) int8_t a[8192];   // (also the 16 x 16 sums of 8 warps)
+    __shared__ __align__(32) int8_t b[C * KC];
+    const I8Tile z = tiles[blockIdx.x];
+    const int8_t* w = weights + (2 * (size_t) z.job + part) * n * k + (size_t) z.col * k;
+    const int warp = threadIdx.x >> 5, tid = threadIdx.x, lane = tid & 31;
+    const int rows = min(R, jobs[z.job].row + jobs[z.job].rows - z.row);
+    const int wr = (warp & 1) * AM * 16, wc = (warp >> 1) * BM * 16;
+    wm::fragment<wm::accumulator, 16, 16, 16, int> acc[AM][BM];
+#pragma unroll
+    for (int i = 0; i < AM; ++i)
+#pragma unroll
+        for (int j = 0; j < BM; ++j) wm::fill_fragment(acc[i][j], 0);
+    uint4 r0[NA], r1[NA], rb[NB];
+    float scale[NA];
+#pragma unroll
+    for (int i = 0; i < NA; ++i) scale[i] = 127.0f / fmaxf(top[z.row + min((tid + i * 256) / Q, rows - 1)], 1e-20f);
+    const auto fetch = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < NA; ++i) {
+            const int e = tid + i * 256, r = min(e / Q, rows - 1);
+            const uint4* p = reinterpret_cast<const uint4*>(x + (size_t) (z.row + r) * k + k0 + e % Q * 16);
+            r0[i] = p[0];
+            r1[i] = p[1];
+        }
+#pragma unroll
+        for (int i = 0; i < NB; ++i) {
+            const int e = tid + i * 256;
+            rb[i] = *reinterpret_cast<const uint4*>(w + (size_t) (e / Q) * k + k0 + e % Q * 16);
+        }
+    };
+    const auto pack = [](unsigned p, unsigned q, float s) {
+        const float2 f = __half22float2(*reinterpret_cast<__half2*>(&p)), g = __half22float2(*reinterpret_cast<__half2*>(&q));
+        return (unsigned) (__float2int_rn(f.x * s) & 255) | (unsigned) (__float2int_rn(f.y * s) & 255) << 8 |
+               (unsigned) (__float2int_rn(g.x * s) & 255) << 16 | (unsigned) __float2int_rn(g.y * s) << 24;
+    };
+    fetch(0);
+    for (int k0 = 0; k0 < k; k0 += KC) {
+#pragma unroll
+        for (int i = 0; i < NA; ++i)
+            reinterpret_cast<uint4*>(a)[tid + i * 256] = make_uint4(pack(r0[i].x, r0[i].y, scale[i]), pack(r0[i].z, r0[i].w, scale[i]),
+                                                                    pack(r1[i].x, r1[i].y, scale[i]), pack(r1[i].z, r1[i].w, scale[i]));
+#pragma unroll
+        for (int i = 0; i < NB; ++i) reinterpret_cast<uint4*>(b)[tid + i * 256] = rb[i];
+        __syncthreads();
+        if (k0 + KC < k) fetch(k0 + KC);
+#pragma unroll
+        for (int s = 0; s < KC; s += 16) {
+            wm::fragment<wm::matrix_a, 16, 16, 16, signed char, wm::row_major> fa[AM];
+            wm::fragment<wm::matrix_b, 16, 16, 16, signed char, wm::col_major> fb[BM];
+#pragma unroll
+            for (int i = 0; i < AM; ++i) wm::load_matrix_sync(fa[i], (const signed char*) a + (wr + i * 16) * KC + s, KC);
+#pragma unroll
+            for (int j = 0; j < BM; ++j) wm::load_matrix_sync(fb[j], (const signed char*) b + (wc + j * 16) * KC + s, KC);
+#pragma unroll
+            for (int i = 0; i < AM; ++i)
+#pragma unroll
+                for (int j = 0; j < BM; ++j) wm::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+    int* mine = reinterpret_cast<int*>(a) + warp * 256;
+#pragma unroll
+    for (int i = 0; i < AM; ++i)
+#pragma unroll
+        for (int j = 0; j < BM; ++j) {
+            __syncwarp();
+            wm::store_matrix_sync(mine, acc[i][j], 16, wm::mem_row_major);
+            __syncwarp();
+#pragma unroll
+            for (int e = lane; e < 256; e += 32) {
+                const int r = wr + i * 16 + (e >> 4), c = z.col + wc + j * 16 + (e & 15);
+                if (r < rows) y[(size_t) (z.row + r) * n + c] = (float) mine[e] * (top[z.row + r] * (1.0f / (127.0f * kI8Weight)));
+            }
+        }
+}
+#endif
+
 // ---------------------------------------------------------------- per-stream scratch
 constexpr size_t kPartFloats = (size_t) 2 << 20;   // split partials: 8 MB
 constexpr size_t kCounters = 16384;
@@ -4819,7 +5046,6 @@ static bool mixed_ok(const MixedLayouts& mx, const char* what) {
     return ok;
 }
 
-#if defined(MAYA_USE_HIP)
 static bool launch_relu2_moe(Relu2Plan p, int cb, cudaStream_t s) {
     if (p.count < 1 || p.count > kMaxRelu2Experts || cb < 0 || cb > 2 ||
         p.width <= 0 || p.ff <= 0 || p.width % kCols || p.ff % kCols) { return false; }
@@ -4866,6 +5092,14 @@ bool relu2_moe(const Relu2Pick* picks, int count, const float* x, const float* w
     return launch_relu2_moe(p, cb, s);
 }
 
+bool relu2_rows(const Relu2Pick* picks, const int* row, int count, int first, int n, int rows, int topk, const float* x,
+                const float* weights, float* out, bool reduce, const float* ext, int n_ext, cudaStream_t s) {
+#if !defined(MAYA_USE_HIP)
+    if (use_legacy()) return legacy::relu2_rows(picks, row, count, first, n, rows, topk, x, weights, out, reduce, ext, n_ext, s);
+#endif
+    return false;
+}
+
 bool relu2_moe_device(const Relu2Pick* picks, int count, int width, int ff, int cb,
                       const float* x, const float* weights, float* out, cudaStream_t s) {
     Relu2Plan p{};
@@ -4878,7 +5112,6 @@ bool relu2_moe_device(const Relu2Pick* picks, int count, int width, int ff, int 
     p.out = out;
     return launch_relu2_moe(p, cb, s);
 }
-#endif
 
 void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s) {
     if (a.mix.n > 0) {   // (a mixed layer: the same arithmetic on every GPU, no legacy kernels)
@@ -5236,7 +5469,8 @@ void set_gate_up(const SetArgs& sa, const float* x, int ldx, const int* row_idx,
         return;
     }
 #if !defined(MAYA_USE_HIP)
-    if (!mma_now()) {   // (before sm_80: the portable kernels - on sm_7x the wmma ones)
+    // (before sm_80, and experts at addresses of their own: the portable kernels - the wmma ones where they run)
+    if (!mma_now() || sa.eptr != nullptr) {
         if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
         if (wmma_now() && sa.lay.k2[0] == sa.lay.k2[1] &&
             dispatch<RunWmmaGateUp>(sa.lay.k2[0], sa.lay.cb, sa, x, ldx, row_idx, h16, ldh, s)) {
@@ -5326,7 +5560,8 @@ void set_down(const SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy
     }
 #if !defined(MAYA_USE_HIP)
     if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
-    if (!mma_now()) {   // (before sm_80: the portable kernels - on sm_7x the wmma ones)
+    // (before sm_80, and experts at addresses of their own: the portable kernels - the wmma ones where they run)
+    if (!mma_now() || sa.eptr != nullptr) {
         if (wmma_now() && dispatch<RunWmmaDown>(sa.lay.k2[2], sa.lay.cb, sa, h16, ldh, y, ldy, s)) {
             launch_check("set_down (Volta tensor cores)");
             return;
@@ -5430,6 +5665,77 @@ void reconstruct_inner_rows(const Mat& m, uint16_t* dst, cudaStream_t s) {
     launch_check("reconstruct_inner_rows");
 }
 
+size_t i8_meta_bytes(int jobs, int rows, int width, int ff) {
+#if !defined(MAYA_USE_HIP)
+    const size_t tiles = (size_t) (rows / 128 + jobs) * ((width + 255) / 256 + (ff + 255) / 256);
+    return jobs * sizeof(I8Job) + tiles * sizeof(I8Tile) + (size_t) rows * sizeof(int);
+#else
+    (void) jobs; (void) rows; (void) width; (void) ff;
+    return 0;
+#endif
+}
+
+bool i8_experts(const Mat* up, const Mat* down, const int* counts, int count, const float* x, const int* idx, float clamp,
+                const I8Buffers& b, float* y, cudaStream_t s) {
+#if !defined(MAYA_USE_HIP)
+    const int width = up[0].k, ff = up[0].n;
+    if (count < 1 || width % 256 || ff % 256 || up[0].cb != 2) return false;
+    std::vector<I8Job> jobs(count);
+    std::vector<int> job_of;
+    int rows = 0;
+    for (int j = 0; j < count; ++j) {
+        const Mat &u = up[j], &d = down[j];
+        if (u.k != width || u.n != ff || d.k != ff || d.n != width || u.k2 != up[0].k2 || d.k2 != u.k2 || u.cb != 2 || d.cb != 2)
+            return false;
+        jobs[j] = {{u, d}, rows, counts[j]};
+        job_of.insert(job_of.end(), counts[j], j);
+        rows += counts[j];
+    }
+    std::vector<I8Tile> tiles;   // up's of 128 rows, up's of 64, then down's
+    int n[4] = {};
+    for (int q = 0; q < 4; ++q) {
+        const size_t before = tiles.size();
+        for (int j = 0; j < count; ++j)
+            for (int r = 0; r < counts[j]; r += 128)
+                if ((counts[j] - r <= 64) == (q & 1))
+                    for (int c = 0; c < (q < 2 ? ff : width); c += 256) tiles.push_back({j, jobs[j].row + r, c});
+        n[q] = (int) (tiles.size() - before);
+    }
+    const size_t job_bytes = count * sizeof(I8Job), tile_bytes = tiles.size() * sizeof(I8Tile), row_bytes = rows * sizeof(int);
+    std::vector<uint8_t> meta(job_bytes + tile_bytes + row_bytes);
+    std::memcpy(meta.data(), jobs.data(), job_bytes);
+    std::memcpy(meta.data() + job_bytes, tiles.data(), tile_bytes);
+    std::memcpy(meta.data() + job_bytes + tile_bytes, job_of.data(), row_bytes);
+    cudaMemcpyAsync(b.meta, meta.data(), meta.size(), cudaMemcpyHostToDevice, s);
+    cudaMemsetAsync(b.top, 0, 2 * (size_t) rows * sizeof(float), s);
+    launch_check("i8_experts upload");
+    const auto* dj = reinterpret_cast<const I8Job*>(b.meta);
+    const auto* dt = reinterpret_cast<const I8Tile*>(b.meta + job_bytes);
+    const auto* dr = reinterpret_cast<const int*>(b.meta + job_bytes + tile_bytes);
+    const auto blocks = [&](int cols) { return (unsigned) (((long long) rows * (cols / kCols) + kWarps - 1) / kWarps); };
+    if (!dispatch<RunI8Weights>(up[0].k2, 2, dj, count, 2 * (width / kCols) * (ff / kCols), b.weights, s)) return false;
+    float* const top[2] = {b.top, b.top + rows};
+    i8_rot_in_kernel<<<blocks(width), kThreads, 0, s>>>(x, width, idx, dj, dr, rows, width, b.half, reinterpret_cast<unsigned*>(top[0]));
+    for (int part = 0; part < 2; ++part) {
+        const int out = part ? width : ff, in = part ? ff : width;
+        float* dst = part ? y : b.hidden;
+        if (part) i8_relu2_kernel<<<blocks(ff), kThreads, 0, s>>>(b.hidden, dj, dr, rows, ff, clamp, b.half, reinterpret_cast<unsigned*>(top[1]));
+        if (n[2 * part])
+            i8_product_kernel<4><<<(unsigned) n[2 * part], 256, 0, s>>>(dt, dj, b.half, top[part], b.weights, dst, part, out, in);
+        dt += n[2 * part];
+        if (n[2 * part + 1])
+            i8_product_kernel<2><<<(unsigned) n[2 * part + 1], 256, 0, s>>>(dt, dj, b.half, top[part], b.weights, dst, part, out, in);
+        dt += n[2 * part + 1];
+    }
+    i8_rot_out_kernel<<<blocks(width), kThreads, 0, s>>>(y, dj, dr, rows, width);
+    launch_check("i8_experts");
+    return true;
+#else
+    (void) up; (void) down; (void) counts; (void) count; (void) x; (void) idx; (void) clamp; (void) b; (void) y; (void) s;
+    return false;
+#endif
+}
+
 void rows_rot_f16(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh, uint16_t* out,
                   cudaStream_t s) {
     if (nrows <= 0) return;
@@ -5455,6 +5761,15 @@ void rows_rot_swiglu_rot_f16(const float* gu, int ldg, int nrows, int nff, const
     rows_rot_swiglu_rot_f16_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(
         gu, ldg, nrows, nff, sv_g, sv_u, su_d, limit, h16);
     launch_check("rows_rot_swiglu_rot_f16");
+}
+
+void rows_rot_relu2_rot_f16(const float* h, int nrows, int nff, const uint16_t* sv_u, const uint16_t* su_d,
+                            float clamp, uint16_t* h16, cudaStream_t s) {
+    if (nrows <= 0) return;
+    const long long warps = (long long) nrows * (nff / kCols);
+    rows_rot_relu2_rot_f16_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(h, nrows, nff, sv_u,
+                                                                                                  su_d, clamp, h16);
+    launch_check("rows_rot_relu2_rot_f16");
 }
 
 void rows_rot_out(float* y, int ldy, int nrows, int ncols, const uint16_t* svh, cudaStream_t s) {

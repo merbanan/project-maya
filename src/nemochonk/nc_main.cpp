@@ -673,12 +673,12 @@ int run(int argc, char ** argv) {
         return fail("--rhelper and --rhelper-serve are not supported with NemoChonk EXL3", 2);
     }
     if (!a.info && is_exl3 && a.backend != "cpu") {
-#if defined(NC_WITH_HIP)
-        if (a.backend != "hip" || a.gpus.size() > 1 || !a.layer_split.empty()) {
-            return fail("NemoChonk EXL3 supports CPU or one HIP device", 2);
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP)
+        if (a.backend == "sycl" || a.gpus.size() > 1 || !a.layer_split.empty()) {
+            return fail("NemoChonk EXL3 supports CPU or one CUDA / HIP device", 2);
         }
 #else
-        return fail("NemoChonk EXL3 GPU inference requires a HIP build", 2);
+        return fail("NemoChonk EXL3 GPU inference requires a CUDA or HIP build", 2);
 #endif
     }
     if (!a.serve && !a.info && !a.ids_mode && a.rhelper_serve.empty()) {
@@ -834,7 +834,7 @@ int run(int argc, char ** argv) {
         say("maya-nemochonk: repeatable mode enabled (--repeatable / MAYA_NC_REPEATABLE=1)");
     }
 
-    const bool exl3_ref = is_exl3 && a.backend == "hip" &&
+    const bool exl3_ref = is_exl3 && a.backend != "cpu" &&
                          env_i64("MAYA_NC_EXL3_REF", 0, 1, 0) != 0;
     std::unique_ptr<nc::backend> be;
     try {
@@ -846,14 +846,14 @@ int run(int argc, char ** argv) {
             c.n_threads = threads;
             c.n_ctx = ctx;
             c.n_seq_max = std::max(1, a.parallel);
-            c.n_ubatch = (uint32_t) std::max<int64_t>(1, std::min<int64_t>(a.prefill_chunk, 4096));
+            c.n_ubatch = (uint32_t) std::max<int64_t>(1, std::min<int64_t>(a.prefill_chunk, 8192));
             c.kv = a.kv;
             c.mtp = want_mtp;
-#if defined(NC_WITH_HIP)
-            if (is_exl3 && a.backend == "hip") {
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP)
+            if (is_exl3 && a.backend != "cpu") {
                 constexpr uint64_t GiB = 1ull << 30;
                 const uint64_t reserve = a.reserve_gb_given ? (uint64_t) (a.reserve_gb * (double) GiB) : 8 * GiB;
-                c.exl3 = nc::make_exl3_hip_device(a.gpus.empty() ? 0 : a.gpus.front(), reserve,
+                c.exl3 = nc::make_exl3_gpu_device(a.gpus.empty() ? 0 : a.gpus.front(), reserve,
                                                  a.expert_cache_mib < 0 ? UINT64_MAX : (uint64_t) a.expert_cache_mib << 20);
             }
 #endif
@@ -881,7 +881,7 @@ int run(int argc, char ** argv) {
             c.layer_counts = a.layer_split;
             c.n_ctx = ctx;
             c.n_seq_max = std::max(1, a.parallel);
-            c.n_ubatch = (uint32_t) std::max<int64_t>(1, std::min<int64_t>(a.prefill_chunk, 4096));
+            c.n_ubatch = (uint32_t) std::max<int64_t>(1, std::min<int64_t>(a.prefill_chunk, 8192));
             c.kv = a.kv;
             c.kv_streaming = a.kv_streaming;
             c.kv_resident = a.kv_resident;

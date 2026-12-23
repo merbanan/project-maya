@@ -13,7 +13,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/nemochonk.cmake")
 
 add_executable(nc_test_exl3 test_exl3.cpp)
 target_link_libraries(nc_test_exl3 PRIVATE nc_core)
-if(MAYA_ENABLE_HIP)
+if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   target_link_libraries(nc_test_exl3 PRIVATE nc_gpu)
 endif()
 add_test(NAME nc_test_exl3 COMMAND nc_test_exl3)

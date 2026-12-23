@@ -8,7 +8,7 @@
 #include <vector>
 
 int main(int argc, char ** argv) {
-    const bool use_hip = argc == 2 && std::strcmp(argv[1], "--hip") == 0;
+    const bool use_gpu = argc == 2 && (std::strcmp(argv[1], "--gpu") == 0 || std::strcmp(argv[1], "--hip") == 0);
     constexpr int k = 128, n = 256, k2 = 8;
     // Shard tensors need not be naturally aligned. Compare reconstructed rows
     // against the batched CPU path, including a permutation that crosses bands.
@@ -48,11 +48,11 @@ int main(int argc, char ** argv) {
     const double rms = std::sqrt(error / reference);
     std::printf("EXL3 reconstructed rows versus permuted matmul, relative RMS %.6g\n", rms);
     if (!(rms < 0.002)) { return 1; }
-    if (!use_hip) { return 0; }
-#if defined(NC_WITH_HIP)
+    if (!use_gpu) { return 0; }
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP)
     // Force streaming by setting the cache limit to zero. Cross the GPU batch
     // boundary and validate both the output permutation and padded row strides.
-    auto gpu = nc::make_exl3_hip_device(0, 0, 0);
+    auto gpu = nc::make_exl3_gpu_device(0, 0, 0);
     constexpr int batch = 75, xs = k + 5, ys = n + 7;
     std::vector<float> xb(batch * xs), cb(batch * ys, -1.0f), gb(batch * ys, -1.0f);
     for (int i = 0; i < batch * xs; ++i) { xb[i] = std::sin((float) i * 0.19f) * 0.1f; }
@@ -76,9 +76,9 @@ int main(int argc, char ** argv) {
         for (int j = n; j < ys; ++j) { if (gb[t * ys + j] != -1.0f) { return 1; } }
     }
     const double gpu_rms = std::sqrt(error / reference);
-    std::printf("EXL3 HIP versus CPU batched projection, relative RMS %.6g\n", gpu_rms);
+    std::printf("EXL3 GPU versus CPU batched projection, relative RMS %.6g\n", gpu_rms);
     if (!(gpu_rms < 0.002)) { return 1; }
-    auto grouped = nc::make_exl3_hip_device(0, 0, 64u << 20);
+    auto grouped = nc::make_exl3_gpu_device(0, 0, 64u << 20);
     std::vector<float> p0(3 * ys), p1(3 * ys), q0(3 * ys), q1(3 * ys);
     const nc::exl3_projection projections[] = {{&m, perm.data(), p0.data(), ys}, {&other, nullptr, p1.data(), ys}};
     if (!grouped->project(projections, 2, xb.data(), xs, 3)) { return 1; }
@@ -131,10 +131,10 @@ int main(int argc, char ** argv) {
         reference += (double) ref[i] * ref[i];
     }
     const double routed_rms = std::sqrt(error / reference);
-    std::printf("EXL3 HIP versus CPU grouped experts, relative RMS %.6g\n", routed_rms);
+    std::printf("EXL3 GPU versus CPU grouped experts, relative RMS %.6g\n", routed_rms);
     return routed_rms < 0.003 ? 0 : 1;
 #else
-    std::fprintf(stderr, "EXL3 test was built without HIP\n");
+    std::fprintf(stderr, "EXL3 test was built without a GPU backend\n");
     return 1;
 #endif
 }

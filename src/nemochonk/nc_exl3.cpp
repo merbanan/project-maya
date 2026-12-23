@@ -19,6 +19,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -776,10 +777,12 @@ std::unique_ptr<gguf_model_file> open_exl3(const std::string & path) {
     const int64_t embed_rows = V;
     std::vector<float> embed((size_t) embed_rows * (size_t) E);
     const std::vector<float> cb = codebook();
-    std::vector<uint16_t> symbols((size_t) (E / groups));
-    std::vector<float> buf((size_t) (E / groups));
     const int dim = (int) (E / groups);
-    for (int64_t row = 0; row < embed_rows; ++row) {
+    // Each row unpacks on its own: spread them over the cores (17 s on one Zen 2 core).
+    const auto unpack_rows = [&](int64_t first, int64_t last) {
+    std::vector<uint16_t> symbols((size_t) dim);
+    std::vector<float> buf((size_t) dim);
+    for (int64_t row = first; row < last; ++row) {
         for (int64_t g = 0; g < groups; ++g) {
             const uint8_t * packed = emb_trel.data + (size_t) (row * words + g * ring) * 2;
             auto word = [&](int i) {
@@ -807,6 +810,16 @@ std::unique_ptr<gguf_model_file> open_exl3(const std::string & path) {
                 embed[(size_t) (row * E + g * dim + i)] = buf[(size_t) i] * signs[(size_t) (g * dim + i)];
             }
         }
+    }
+    };
+    {
+        const int workers = (int) std::clamp(std::thread::hardware_concurrency(), 1u, 32u);
+        const int64_t share = (embed_rows + workers - 1) / workers;
+        std::vector<std::thread> pool;
+        for (int64_t first = 0; first < embed_rows; first += share) {
+            pool.emplace_back(unpack_rows, first, std::min(embed_rows, first + share));
+        }
+        for (auto & th : pool) { th.join(); }
     }
     add_f32("tok_embeddings.weight", {E, V}, std::move(embed));
     add_exl3_view("output.weight", "lm_head");

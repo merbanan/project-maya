@@ -75,7 +75,6 @@ struct MvJob {
 constexpr int kMaxMvJobs = 8;
 constexpr int kMaxMvCols = 16;   // a job's activations at most
 bool mv(const MvJob* jobs, int n, cudaStream_t s);
-#if defined(MAYA_USE_HIP)
 constexpr int kMaxRelu2Experts = 16;
 struct Relu2Pick {
     Mat up;
@@ -84,11 +83,15 @@ struct Relu2Pick {
 };
 /// One token's routed EXL3 experts with NemoChonk's tanh-clamped squared ReLU.
 bool relu2_moe(const Relu2Pick* picks, int count, const float* x, const float* weights, float* out, cudaStream_t s);
+/// Several tokens' experts in one launch (count <= 48, topk <= 16; pick e is token row[e]'s): runs picks [first, first +
+/// n), and with `reduce` then adds every token's experts up into out[row].  A caller launches the picks already in VRAM
+/// first and the uploaded ones after.  The last n_ext picks have no weights here: ext[pick] holds their output.  False (nothing launched): not covered - GPUs that decode with v1.1.8's kernels only.
+constexpr int kMaxRowPicks = 48;
+bool relu2_rows(const Relu2Pick* picks, const int* row, int count, int first, int n, int rows, int topk, const float* x,
+                const float* weights, float* out, bool reduce, const float* ext, int n_ext, cudaStream_t s);
 /// The same product with a plan supplied by another GPU kernel.
 bool relu2_moe_device(const Relu2Pick* picks, int count, int width, int ff, int cb,
                       const float* x, const float* weights, float* out, cudaStream_t s);
-
-#endif
 
 /// The calling thread's launches of mv(), moe_gate_up() and moe_down() read `flag` (a device int) first and do no work
 /// while it is non-zero (glmf::set_skip's, which sets it: a pipelined window's tokens past a wrong draft); nullptr (the
@@ -204,7 +207,7 @@ struct SetArgs {
     size_t stride = 0;
     ExpertLayout lay;
     MixedLayouts mix;     // (n > 0: expert e's blob at eptr[e] (device), its layout by class - wbase, stride, lay unused)
-    const unsigned long long* eptr = nullptr; // HIP can also use this with a single shared layout.
+    const unsigned long long* eptr = nullptr; // also taken with a single shared layout (n == 0).
     int n_exp = 0;
     const int* bounds = nullptr;
     int row0 = 0;
@@ -237,12 +240,29 @@ void reconstruct_inner_rows(const Mat& m, uint16_t* dst, cudaStream_t s);
 /// floats a row): an EXL3 matrix's rotated input rows, as the decode kernels rotate theirs.
 void rows_rot_f16(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh, uint16_t* out,
                   cudaStream_t s);
+/// Routed experts of one shape (mul1 weights) in a few launches with INT8 tensor cores: y[r] = down(relu2(up(x[idx[r]]))),
+/// expert j's counts[j] rows after expert j - 1's.  Weights and activations are rounded to INT8, so the results differ
+/// slightly from the FP16 path's.  False: not supported here (HIP, another codebook), nothing launched.
+struct I8Buffers {
+    int8_t* weights;     // count x 2 x width x ff
+    uint16_t* half;      // rows x max(width, ff)
+    float* hidden;       // rows x ff
+    float* top;          // rows x 2
+    uint8_t* meta;       // i8_meta_bytes
+};
+size_t i8_meta_bytes(int jobs, int rows, int width, int ff);
+bool i8_experts(const Mat* up, const Mat* down, const int* counts, int count, const float* x, const int* idx, float clamp,
+                const I8Buffers& b, float* y, cudaStream_t s);
 /// Pair of rotated input rows (gate & up) reading each scattered x[idx[r]] once.
 void rows_rot_f16_pair(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh0,
                        const uint16_t* suh1, uint16_t* out0, uint16_t* out1, cudaStream_t s);
 /// Fused rows_rot_out(gate) + rows_rot_out(up) + clamped SwiGLU + rows_rot_f16(down) in one warp-per-128-cols pass.
 void rows_rot_swiglu_rot_f16(const float* gu, int ldg, int nrows, int nff, const uint16_t* sv_g, const uint16_t* sv_u,
                              const uint16_t* su_d, float limit, uint16_t* h16, cudaStream_t s);
+/// Fused rows_rot_out(up) + max(0, clamp tanh(h / clamp))^2 + rows_rot_f16(down): h holds nrows x nff packed F32 rows,
+/// 16-byte aligned; h16 the down product's rotated FP16 input.
+void rows_rot_relu2_rot_f16(const float* h, int nrows, int nff, const uint16_t* sv_u, const uint16_t* su_d,
+                            float clamp, uint16_t* h16, cudaStream_t s);
 /// y[r][c] = H(y_r)[c] * svh[c] in place for r < nrows, c < ncols (each 128 values one block; ldy floats a row).
 void rows_rot_out(float* y, int ldy, int nrows, int ncols, const uint16_t* svh, cudaStream_t s);
 /// The decoded W' alone, row-major [k][n] F16 bits (tests).

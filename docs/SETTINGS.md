@@ -3465,13 +3465,14 @@ unset.
 
 Pass the sharded Nano EXL3 safetensors directory to `--model` and use the export's
 tokenizer with `--ids`, `--tokens`, or the serve protocol. Select `--backend cpu`
-for CPU inference or `--backend hip --gpus 0` for one AMD GPU. The HIP scheduler
+for CPU inference, `--backend cuda --gpus 0` for one NVIDIA GPU or `--backend hip
+--gpus 0` for one AMD GPU. The GPU scheduler
 keeps GDP state, sparse attention caches, routing, and the expert reduction on
 the device. The FP32 token embedding table uses about 3 GiB of host memory on
 the Preview export. EXL3 supports the text trunk on one GPU.
 
 Packed dense projections are loaded at startup. The expert cache retains
-packed matrices and uses a separate HIP copy stream with a bounded pinned
+packed matrices and uses a separate GPU copy stream with a bounded pinned
 staging ring for misses. Decode submits small projections together, reads
 expert IDs while computing the shared expert, and submits resident routed
 experts before cold ones. Larger prefill groups use WMMA on supported GPUs.
@@ -3479,14 +3480,14 @@ Nonresident prefill experts with up to 64 rows can use two reusable GPU
 staging buffers, leaving the resident cache available for frequently used
 experts. Decode uses eager launches while CPU-side miss scheduling is active.
 
-`--reserve-gb` sets the HIP-memory reserve (8 GiB by default for EXL3).
+`--reserve-gb` sets the GPU-memory reserve (8 GiB by default for EXL3).
 `--expert-cache` sets the packed expert cache limit in MiB. Dense projections
 and working buffers have their own allocations. The staging path keeps room
 for the active expert batch. Physical VRAM headroom can be measured with the
 benchmark watchdog.
 
 Set `MAYA_NC_EXL3_CPU_PREFILL=1` to run small cold expert groups on the
-CPU while HIP handles the other groups. `MAYA_NC_EXL3_CPU_PREFILL_ROWS`
+CPU while the GPU handles the other groups. `MAYA_NC_EXL3_CPU_PREFILL_ROWS`
 sets the maximum rows per CPU expert (8 by default). For profile-based
 warmup, use `MAYA_NC_EXPERT_PROFILE` with a profile captured using
 `MAYA_NC_EXPERT_PROFILE_OUT`. With
@@ -3512,7 +3513,7 @@ and `MAYA_NC_EXL3_BATCH_WMMA=0` to submit expert WMMA jobs individually.
 and `MAYA_NC_EXL3_BULK_WMMA=1` groups more resident prompt experts per launch.
 `MAYA_NC_EXL3_TILED=0`, `MAYA_NC_EXL3_ASYNC=0`, and
 `MAYA_NC_EXL3_REUSE=0` disable the relevant kernel or cache choices.
-`MAYA_NC_EXL3_REF=1` selects the HIP-accelerated reference scheduler for
+`MAYA_NC_EXL3_REF=1` selects the GPU-accelerated reference scheduler for
 comparisons.
 
 `MAYA_NC_EXL3_GROUPED=0` submits small decode projections and routed
@@ -3523,7 +3524,7 @@ convolutions in one thread (on by default; prompts of 32 or more tokens).
 `MAYA_NC_EXL3_FAST_DECODE=1` runs a decode token's routed experts in one
 fused launch when all of them are resident and the CPU decode lane is off
 (off by default).
-Set `MAYA_NC_EXL3_MAPPED_PREFILL=1` to let HIP stage cold prompt experts
+Set `MAYA_NC_EXL3_MAPPED_PREFILL=1` to let the GPU stage cold prompt experts
 directly from the checkpoint mappings. `MAYA_NC_EXL3_COLD_BULK=1` also
 groups compatible staged experts for WMMA when bulk WMMA is enabled.
 `MAYA_NC_EXL3_DENSE_TILE_ROWS` sets the dense projection tile size
@@ -3532,7 +3533,7 @@ between 64 and 512 rows (64 by default).
 Set `MAYA_NC_EXL3_MAPPED_DECODE=1` to keep single-token expert selection and
 cold weight staging on the GPU. `MAYA_NC_EXL3_MAPPED_CACHE_SLOTS` reserves
 additional GPU storage for cold expert pairs. It accepts 0 to 1024 slots
-in multiples of four and defaults to 0. `MAYA_NC_GRAPH=1` enables HIP graph
+in multiples of four and defaults to 0. `MAYA_NC_GRAPH=1` enables GPU graph
 replay for eligible mapped decode calls. The engine reports when capture
 succeeds.
 
@@ -3544,7 +3545,31 @@ uses additional VRAM beyond `--expert-cache`. Measure its headroom with
 both code and prose before using a larger cache.
 
 Prompt WMMA tuning, all off by default with unchanged answers:
-`EXL3_WMMA_K3_SHAPE=1` runs the shaped WMMA down kernel for 3-bit experts.
+`EXL3_WMMA_K3_SHAPE=1` runs the shaped WMMA down kernel for 3-bit experts (HIP only).
+On NVIDIA GPUs, prompt steps of 128 tokens or more multiply dense layers and
+heavily used experts with cuBLAS in FP16 (`MAYA_NC_EXL3_BLAS=0` disables,
+`MAYA_NC_EXL3_BLAS_MIN_ROWS` sets the token count, default 128).
+`MAYA_NC_EXL3_PIN=1` pins the checkpoint in host memory (its full size) so
+missing experts upload without a staging copy. Without it,
+`MAYA_NC_EXL3_PACK_THREADS` (default 4) and `MAYA_NC_EXL3_COPY_THREADS`
+(default 1) set the CPU threads that copy prompt and decode experts.
+`MAYA_NC_EXL3_BANKS` sets the number of prompt upload buffers (default 2).
+`MAYA_NC_EXL3_ROWS_DECODE=0` launches a token's experts one draft row at a
+time; `MAYA_NC_EXL3_WINDOW_DECODE=0` sends draft checks the prompt way.
+On NVIDIA GPUs, drafting with MTP needs `MAYA_NC_MTP_GRAPH=0` for now.
+
+With a prompt step above 64 tokens the large prompt buffers are lent to the expert cache between prompts, so one
+configuration serves both long prompts and fast answers; `MAYA_NC_WS_LEND=0` turns that off, and
+`MAYA_NC_EXL3_LEND_STEP` (2) is how many experts a layer each decode step loads into the lent memory.
+`MAYA_NC_EXL3_CPU_SPLIT=1` (off) lets the CPU compute part of a decode step's missing experts while the others upload;
+`MAYA_NC_EXL3_SPLIT_CPU_US` (160) and `MAYA_NC_EXL3_SPLIT_UPLOAD_US` (210) are the assumed costs of one expert row on
+the CPU and one expert's upload, and `MAYA_NC_EXL3_SPLIT_THREADS` the CPU threads (all physical cores).
+`MAYA_NC_EXL3_I8_MIN_ROWS=64` (0: off) runs a prompt's experts with 64 to `MAYA_NC_EXL3_I8_MAX_ROWS` (1024) rows in
+groups on the INT8 tensor cores: weights and activations are rounded to 8 bits, so results differ slightly from FP16.
+`MAYA_NC_MTP_KV_ONLY=0` runs the MTP block's experts for every prompt token although only its KV rows are kept.
+`MAYA_Q4_SNAPSHOT_EVERY` defaults to 4096 or the prompt step, whichever is larger: a restore point ends a step.
+`MAYA_EXL3_MV_FIXED=0` turns off the decode kernels built for 2, 3 and 4 rows.
+
 `MAYA_NC_EXL3_HOMOGENEOUS_WMMA=1` passes one shared layout to grouped and
 bulk WMMA jobs. `MAYA_NC_EXL3_SORT_WMMA_ROWS=1` orders bulk experts by row
 count. `MAYA_NC_EXL3_BULK_MIN_ROWS` and `MAYA_NC_EXL3_BULK_MAX_ROWS` set
@@ -3555,6 +3580,6 @@ cache fill the mapped decode slots, and prefill reads experts it finds there
 in place (`MAYA_NC_EXL3_SHARED_SLOTS=0` disables). Draft verify windows of up
 to 8 rows route through the mapped decode slots
 (`MAYA_NC_EXL3_MAPPED_VERIFY=0` sends them the prefill way) and are replayed
-as HIP graphs with `MAYA_NC_GRAPH=1` (`MAYA_NC_EXL3_VERIFY_GRAPH=0` keeps them
+as GPU graphs with `MAYA_NC_GRAPH=1` (`MAYA_NC_EXL3_VERIFY_GRAPH=0` keeps them
 out of the graph). The EXL3 checkpoint's MTP block is loaded for
 `--drafting mtp`.

@@ -344,15 +344,18 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
 // kernels share a tile's decode among the rows of an MMA, but with block_gemv's own F32 arithmetic, so outc[c * 128 +
 // i] (i < 128) is bit for bit block_gemv's red[i] for activation c alone.  Ends with a __syncthreads.
 constexpr int kNC = 4;
-template <int K2, int cb, bool F32>
+// NCF: the activation count when it is known at compile time (the same bits, no branch a tile), else 0.
+template <int K2, int cb, bool F32, int NCF = 0>
 __device__ void block_gemv_n(const uint32_t* __restrict__ tr, int ld, int tc0, int ks0, int ks1, const __half* xs,
-                             int nc, uint32_t* stage, float* red, float* outc) {
+                             int nc_run, uint32_t* stage, float* red, float* outc, int pitch = kMaxKR) {
+    constexpr int NM = NCF > 0 ? NCF : kNC;
+    const int nc = NCF > 0 ? NCF : nc_run;
     constexpr int W = 4 * K2, TW = 8 * W;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     uint32_t* st = stage + warp * TW;
-    float acc[kNC][8][2];
+    float acc[NM][8][2];
 #pragma unroll
-    for (int c = 0; c < kNC; ++c)
+    for (int c = 0; c < NM; ++c)
 #pragma unroll
         for (int t = 0; t < 8; ++t) acc[c][t][0] = acc[c][t][1] = 0.0f;
     const int kk = (lane & 3) * 2;
@@ -362,11 +365,11 @@ __device__ void block_gemv_n(const uint32_t* __restrict__ tr, int ld, int tc0, i
 #pragma unroll
         for (int i = lane; i < TW; i += 32) st[i] = src[i];
         __syncwarp();
-        float x[kNC][4];
+        float x[NM][4];
 #pragma unroll
-        for (int c = 0; c < kNC; ++c) {
-            const __half* xk = xs + c * kMaxKR + (ks - ks0) * 16;
-            if (c < nc) {
+        for (int c = 0; c < NM; ++c) {
+            const __half* xk = xs + c * pitch + (ks - ks0) * 16;
+            if (NCF > 0 || c < nc) {
                 x[c][0] = __half2float(xk[kk]);
                 x[c][1] = __half2float(xk[kk + 1]);
                 x[c][2] = __half2float(xk[kk + 8]);
@@ -378,8 +381,8 @@ __device__ void block_gemv_n(const uint32_t* __restrict__ tr, int ld, int tc0, i
             float v[8];
             decode8<K2, cb, F32>(st + t * W, lane, v);
 #pragma unroll
-            for (int c = 0; c < kNC; ++c)
-                if (c < nc) {
+            for (int c = 0; c < NM; ++c)
+                if (NCF > 0 || c < nc) {
                     acc[c][t][0] = dot4_acc(acc[c][t][0], v, x[c][0], x[c][1], x[c][2], x[c][3]);
                     acc[c][t][1] = dot4_acc(acc[c][t][1], v + 4, x[c][0], x[c][1], x[c][2], x[c][3]);
                 }
@@ -387,8 +390,8 @@ __device__ void block_gemv_n(const uint32_t* __restrict__ tr, int ld, int tc0, i
     }
     // per activation, block_gemv's reduction
 #pragma unroll
-    for (int c = 0; c < kNC; ++c) {
-        if (c >= nc) break;
+    for (int c = 0; c < NM; ++c) {
+        if (NCF == 0 && c >= nc) break;
 #pragma unroll
         for (int t = 0; t < 8; ++t)
 #pragma unroll
@@ -448,6 +451,7 @@ struct KBatch {
     KJob j[kMaxMvJobs];
     int blk_end[kMaxMvJobs];
     int n;
+    int max_nc = 0, pitch = 0;   // mv_n_kernel's shared memory: the most activations and the widest input slice
 };
 
 // the dynamic shared memory of the several-activation kernels (mv_n_kernel, win_gu_kernel, win_down_kernel):
@@ -462,6 +466,20 @@ struct SmemN {
     uint32_t* stage;
     __half* xs;
 };
+// ... and mv_n_kernel's: only what its launch needs, so an SM holds several blocks (at smem_n_bytes one fills it)
+inline size_t smem_mv_bytes(int K2, int nc, int pitch) {
+    return (size_t) (kWarps * kCols + nc * kCols) * 4 + (size_t) kWarps * 32 * K2 * 4 + (size_t) nc * pitch * 2;
+}
+template <int K2>
+__device__ __forceinline__ SmemN smem_mv(unsigned char* p, int nc) {
+    SmemN s;
+    s.red = (float*) p;
+    s.outc = s.red + kWarps * kCols;
+    s.gu = nullptr;
+    s.stage = (uint32_t*) (s.outc + nc * kCols);
+    s.xs = (__half*) (s.stage + kWarps * 32 * K2);
+    return s;
+}
 template <int K2>
 __device__ __forceinline__ SmemN smem_n(unsigned char* p) {
     SmemN s;
@@ -517,11 +535,11 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const KBatch b) {
 // mv_kernel for a job's nc activations at once (a verify window's tokens): the same input split, the weights read and
 // decoded once for all of them (block_gemv_n), each activation's partials and sums in mv_kernel's order - every
 // activation's y is mv_kernel's for it alone, bit for bit
-template <int K2, int cb, bool F32>
+template <int K2, int cb, bool F32, int NCF>
 __global__ void __launch_bounds__(kThreads) mv_n_kernel(const KBatch b) {
     EXL3_F32_KERNEL(F32);
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    const SmemN sm = smem_n<K2>(smem_raw);
+    const SmemN sm = smem_mv<K2>(smem_raw, b.max_nc);
     __shared__ int last;
     int ji = 0;
     while ((int) blockIdx.x >= b.blk_end[ji]) ++ji;
@@ -532,9 +550,9 @@ __global__ void __launch_bounds__(kThreads) mv_n_kernel(const KBatch b) {
     for (int c = 0; c < J.nc; ++c)
         rotate_in(J.xf != nullptr ? J.xf + c * J.xf_cs : nullptr,
                   J.xq != nullptr ? (const Q81*) ((const uint8_t*) J.xq + c * J.xq_cs) : nullptr, J.suh, k0, k1 - k0,
-                  sm.xs + c * kMaxKR);
+                  sm.xs + c * b.pitch);
     __syncthreads();
-    block_gemv_n<K2, cb, F32>(J.tr, J.ld, g * 8, k0 / 16, k1 / 16, sm.xs, J.nc, sm.stage, sm.red, sm.outc);
+    block_gemv_n<K2, cb, F32, NCF>(J.tr, J.ld, g * 8, k0 / 16, k1 / 16, sm.xs, J.nc, sm.stage, sm.red, sm.outc, b.pitch);
     const int warp = threadIdx.x >> 5;
     const float* bias = J.bias != nullptr ? J.bias + g * kCols : nullptr;
     if (J.S == 1) {
@@ -844,7 +862,16 @@ template <int K2, int cb, bool F32> struct RunMv {
 };
 template <int K2, int cb, bool F32> struct RunMvN {
     static void run(const KBatch& b, int blocks, cudaStream_t s) {
-        mv_n_kernel<K2, cb, F32><<<blocks, kThreads, smem_n_bytes(K2), s>>>(b);
+        // every job with the same count (a verify window's): the kernel built for it (codebook 2's whole bit rates)
+        if constexpr (cb == 2 && !F32 && (K2 & 1) == 0) {
+            int nc = b.n > 0 ? b.j[0].nc : 0;
+            for (int i = 1; i < b.n; ++i) if (b.j[i].nc != nc) nc = 0;
+            static const bool fixed = [] { const char* v = std::getenv("MAYA_EXL3_MV_FIXED"); return v == nullptr || std::atoi(v) != 0; }();
+            if (fixed && nc == 2) { mv_n_kernel<K2, cb, F32, 2><<<blocks, kThreads, smem_mv_bytes(K2, b.max_nc, b.pitch), s>>>(b); return; }
+            if (fixed && nc == 3) { mv_n_kernel<K2, cb, F32, 3><<<blocks, kThreads, smem_mv_bytes(K2, b.max_nc, b.pitch), s>>>(b); return; }
+            if (fixed && nc == 4) { mv_n_kernel<K2, cb, F32, 4><<<blocks, kThreads, smem_mv_bytes(K2, b.max_nc, b.pitch), s>>>(b); return; }
+        }
+        mv_n_kernel<K2, cb, F32, 0><<<blocks, kThreads, smem_mv_bytes(K2, b.max_nc, b.pitch), s>>>(b);
     }
 };
 template <int K2, int cb, bool F32> struct RunWin {
@@ -862,7 +889,12 @@ template <int K2, int cb, bool F32> struct RunWinDown {
 template <int K2, int cb, bool F32> struct AllowSmemN {
     static void run() {
         const int b = (int) smem_n_bytes(K2);
-        cudaFuncSetAttribute(mv_n_kernel<K2, cb, F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, b);
+        cudaFuncSetAttribute(mv_n_kernel<K2, cb, F32, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, b);
+        if constexpr (cb == 2 && !F32 && (K2 & 1) == 0) {
+            cudaFuncSetAttribute(mv_n_kernel<K2, cb, F32, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, b);
+            cudaFuncSetAttribute(mv_n_kernel<K2, cb, F32, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, b);
+            cudaFuncSetAttribute(mv_n_kernel<K2, cb, F32, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, b);
+        }
         cudaFuncSetAttribute(win_gu_kernel<K2, cb, F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, b);
         cudaFuncSetAttribute(win_down_kernel<K2, cb, F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, b);
     }
@@ -976,7 +1008,144 @@ void mv_split(const Mat& m, int sms, int& S, int& kr) {
     S = (m.k + kr - 1) / kr;
 }
 
+// ---------------------------------------------------------------- several tokens' relu2 experts in one launch
+// NemoChonk's routed experts: h = clamp_relu2(up(x[row])), out[row] = sum over its experts of weight * down(h).  Every
+// expert of a window's tokens is one launch's, so a launch's start and tail are paid once and not once a token.
+constexpr int kRowPicks = 48, kUpKR = 768, kDownKR = 1024;
+struct RowPick {
+    const uint32_t *up, *down;
+    const uint16_t *usuh, *usvh, *dsuh, *dsvh;
+    int slot, row;
+};
+struct KRows {
+    RowPick p[kRowPicks];
+    int count, rows, width, ff, first;   // first: the launch's first pick
+    const float* x;
+    const float* weights;                // rows x topk
+    float* hidden;                       // pick x ff
+    float* part;                         // pick x splits x width
+    float* out;
+    int topk;
+    const float* ext;                    // pick x width: the outputs of the picks without weights (computed elsewhere)
+};
+template <int K2, int cb, bool Up>
+__global__ void __launch_bounds__(kThreads) relu2_rows_kernel(const KRows a) {
+    constexpr int KR = Up ? kUpKR : kDownKR;
+    __shared__ __half xs[KR];
+    __shared__ uint32_t stage[kWarps * 32 * K2];
+    __shared__ float red[kWarps * kCols];
+    const int g = blockIdx.x, e = a.first + (int) blockIdx.y, sp = blockIdx.z;
+    const RowPick& p = a.p[e];
+    const int k = Up ? a.width : a.ff, n = Up ? a.ff : a.width;
+    const int k0 = sp * KR, k1 = min(k, k0 + KR);
+    const float* x = Up ? a.x + (size_t) p.row * a.width : a.hidden + (size_t) e * a.ff;
+    rotate_in(x, nullptr, Up ? p.usuh : p.dsuh, k0, k1 - k0, xs);
+    __syncthreads();
+    block_gemv<K2, cb, false>(Up ? p.up : p.down, n / 16, g * 8, k0 / 16, k1 / 16, xs, stage, red);
+    if constexpr (Up) {
+        if (threadIdx.x < 32) {
+            const int lane = threadIdx.x;
+            float v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = red[lane * 4 + i];
+            had128(v, lane);
+            float* h = a.hidden + (size_t) e * a.ff + g * kCols + lane * 4;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float r = fmaxf(0.0f, 16.0f * tanhf(v[i] * h2f(p.usvh[g * kCols + lane * 4 + i]) * 0.0625f));
+                h[i] = r * r;
+            }
+        }
+    } else if (threadIdx.x < kCols) {
+        const int splits = (a.ff + kDownKR - 1) / kDownKR;
+        a.part[((size_t) e * splits + sp) * a.width + g * kCols + threadIdx.x] = red[threadIdx.x];
+    }
+}
+// block (g, row): the row's experts by route slot, whatever order the picks came in (a cache hit changes that order)
+__global__ void __launch_bounds__(kThreads) relu2_rows_reduce(const KRows a) {
+    __shared__ float c[16][kCols];
+    __shared__ int mine[16];
+    const int n_mine = a.topk;
+    const int col = blockIdx.x * kCols, row = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (threadIdx.x == 0) {
+        for (int e = 0; e < a.count; ++e)
+            if (a.p[e].row == row) mine[a.p[e].slot] = e;
+    }
+    __syncthreads();
+    const int splits = (a.ff + kDownKR - 1) / kDownKR;
+    for (int i = warp; i < n_mine; i += kWarps) {
+        const int e = mine[i];
+        if (a.p[e].down == nullptr) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) c[i][lane * 4 + j] = a.ext[(size_t) e * a.width + col + lane * 4 + j];
+            continue;
+        }
+        float v[4] = {};
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            for (int sp = 0; sp < splits; ++sp)
+                v[j] += a.part[((size_t) e * splits + sp) * a.width + col + lane * 4 + j];
+        had128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) c[i][lane * 4 + j] = v[j] * h2f(a.p[e].dsvh[col + lane * 4 + j]);
+    }
+    __syncthreads();
+    if (threadIdx.x < kCols) {
+        float s = 0.0f;
+        for (int i = 0; i < n_mine; ++i) s += a.weights[row * a.topk + i] * c[i][threadIdx.x];
+        a.out[(size_t) row * a.width + col + threadIdx.x] = s;
+    }
+}
+
 }  // namespace
+
+bool relu2_rows(const Relu2Pick* picks, const int* row, int count, int first, int n, int rows, int topk, const float* x,
+                const float* weights, float* out, bool reduce, const float* ext, int n_ext, cudaStream_t s) {
+    if (count < 1 || count > kRowPicks || first < 0 || n < 0 || first + n > count - n_ext || n_ext < 0 || topk > 16 || count != rows * topk)
+        return false;   // (every token brings its topk experts)
+    // (every pick carries its shape, also one whose weights are not here)
+    const Mat &u0 = picks[0].up;
+    const int width = u0.k, ff = u0.n, k2 = u0.k2;
+    if (u0.cb != 2 || (k2 != 4 && k2 != 6 && k2 != 8) || width > kUpKR || width % kCols || ff % kCols) return false;
+    Scratch* sc = scratch(s);
+    if (sc == nullptr) return false;
+    const int splits = (ff + kDownKR - 1) / kDownKR;
+    if ((size_t) count * ((size_t) ff + (size_t) splits * width) > kPartFloats) return false;
+    KRows a;
+    for (int e = 0; e < count; ++e) {
+        const Mat &u = picks[e].up, &d = picks[e].down;
+        if (e >= count - n_ext) {
+            a.p[e] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, picks[e].slot, row[e]};
+            continue;
+        }
+        const bool there = e >= first + n && !reduce;   // (a later launch's: not loaded yet)
+        if (!there && (u.k != width || u.n != ff || d.k != ff || d.n != width || u.k2 != k2 || d.k2 != k2 || u.cb != 2 ||
+                       d.cb != 2 || (u.ld != 0 && u.ld != ff / 16) || (d.ld != 0 && d.ld != width / 16)))
+            return false;
+        a.p[e] = {u.trellis, d.trellis, u.suh, u.svh, d.suh, d.svh, picks[e].slot, row[e]};
+    }
+    a.count = count; a.rows = rows; a.width = width; a.ff = ff; a.first = first; a.topk = topk;
+    a.x = x; a.weights = weights; a.out = out;
+    a.ext = ext;
+    a.hidden = sc->part;
+    a.part = sc->part + (size_t) count * ff;
+    if (n > 0) {
+        const dim3 up((unsigned) (ff / kCols), (unsigned) n), down((unsigned) (width / kCols), (unsigned) n, (unsigned) splits);
+        if (k2 == 4) {
+            relu2_rows_kernel<4, 2, true><<<up, kThreads, 0, s>>>(a);
+            relu2_rows_kernel<4, 2, false><<<down, kThreads, 0, s>>>(a);
+        } else if (k2 == 6) {
+            relu2_rows_kernel<6, 2, true><<<up, kThreads, 0, s>>>(a);
+            relu2_rows_kernel<6, 2, false><<<down, kThreads, 0, s>>>(a);
+        } else {
+            relu2_rows_kernel<8, 2, true><<<up, kThreads, 0, s>>>(a);
+            relu2_rows_kernel<8, 2, false><<<down, kThreads, 0, s>>>(a);
+        }
+    }
+    if (reduce) relu2_rows_reduce<<<dim3((unsigned) (width / kCols), (unsigned) rows), kThreads, 0, s>>>(a);
+    launch_check("relu2_rows");
+    return true;
+}
 
 int launch_errors() { return g_launch_errors.load(std::memory_order_relaxed); }
 
@@ -1080,6 +1249,8 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
             J.part = sc->part + part_at;
             J.cnt = sc->cnt + cnt_at;
             J.nc = nc;
+            b.max_nc = std::max(b.max_nc, nc);
+            b.pitch = std::max(b.pitch, kr);
             J.xf_cs = job.xf_cs;
             J.xq_cs = job.xq_cs;
             J.y_cs = job.y_cs;

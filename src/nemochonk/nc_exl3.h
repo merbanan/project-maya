@@ -68,20 +68,29 @@ public:
     // number of experts made resident in either.
     virtual size_t warm_experts(const std::vector<exl3_ranked_expert> & ranked) = 0;
     virtual void warm_matrix(const exl3_mat & m, const int32_t * perm) = 0;
-    virtual void read_routes_device(const int32_t * ids, int count, void * stream) = 0;
+    // latent (values floats): the experts' inputs, for the experts a decode step runs on the CPU.
+    virtual void read_routes_device(const int32_t * ids, int count, void * stream,
+                                    const float * latent = nullptr, int values = 0) = 0;
     virtual bool project_device(const exl3_projection * jobs, int count,
                                 const float * x, int xs, int tokens, void * stream) = 0;
+    // y = down(relu2(up(x))) for a prompt chunk; false: the device takes the two products one by one.
+    virtual bool relu2_pair_device(const exl3_mat & up, const exl3_mat & down, const float * x, int xs,
+                                   int tokens, float * y, int ys, void * stream) = 0;
     virtual void matmul_device(const exl3_mat & m, const int32_t * perm, const float * x, int xs,
                                int tokens, float * y, int ys, void * stream) = 0;
     virtual void routed_device(const exl3_mat * up, const exl3_mat * down, int experts,
                                const float * latent, int tokens, int topk, const float * weights, float * result,
                                void * stream, uint64_t * route_counts = nullptr) = 0;
+    // Device memory the caller leaves idle until reclaim(): it holds experts meanwhile. Both need an idle device.
+    // Returns the bytes in use; the experts the last prompt routed to most come first.
+    virtual size_t lend(const std::vector<std::pair<uint8_t *, size_t>> & spans) = 0;
+    virtual void reclaim() = 0;
     virtual const std::string & description() const = 0;
     virtual uint64_t bytes() const = 0;
 };
 
-#if defined(NC_WITH_HIP)
-std::shared_ptr<exl3_device> make_exl3_hip_device(int device, uint64_t reserve, uint64_t cache_cap);
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP)
+std::shared_ptr<exl3_device> make_exl3_gpu_device(int device, uint64_t reserve, uint64_t cache_cap);
 #endif
 
 }  // namespace nc
