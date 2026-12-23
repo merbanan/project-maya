@@ -36452,13 +36452,20 @@ class cuda_backend final : public backend {
 
     // Single-GPU / mixed-Lead local MTP runner for T<=kVerifyWindow: supports deferred catchup+draft0 fusion,
     // last-token-only output GEMV + 1-pass online logits_top, and single-GPU HIP/CUDA Graph capture.
+    // CUDA: a native EXL3 layer reads its routes back within the step, which a graph capture cannot hold.
+    bool mtp_graph_wanted() const {
+#if !defined(MAYA_USE_HIP)
+        if (exl3_ && mtp_layer_.ffn == ffn_kind::moe) { return false; }
+#endif
+        return env_flag("MAYA_NC_MTP_GRAPH") != 0 && env_flag("MAYA_NC_GRAPH") != 0;
+    }
     cudaStream_t mtp_stream0() const {
         if (mixed_helper_) { return devs_[0].stream; }
 #if !defined(MAYA_USE_SYCL)
         const bool mtp_all_vram = (mtp_layer_.ffn != ffn_kind::moe) ||
                                   (!mtp_layer_.has_helper && !mtp_layer_.up_table_d && mtp_layer_.exp_tier.empty());
         if (mtp_all_vram && !mtp_token_embd_on_host_ &&
-            env_flag("MAYA_NC_MTP_GRAPH") != 0 && env_flag("MAYA_NC_GRAPH") != 0
+            mtp_graph_wanted()
 #if defined(MAYA_USE_HIP)
             && devs_[0].sdma_slots == 0
 #endif
@@ -36481,14 +36488,10 @@ class cuda_backend final : public backend {
         const cudaStream_t st0 = mtp_stream0();
         cudaSetDevice(d.runtime);
 
-        const int mg_env = env_flag("MAYA_NC_MTP_GRAPH");
-        const int g_env  = env_flag("MAYA_NC_GRAPH");
 #if defined(MAYA_USE_SYCL)
         const bool mtp_graph_on = false;
-#elif defined(MAYA_USE_HIP)
-        const bool mtp_graph_on = (mg_env != 0) && (g_env != 0);
 #else
-        const bool mtp_graph_on = (mg_env != 0) && (g_env != 0);
+        const bool mtp_graph_on = mtp_graph_wanted();
 #endif
         const bool mtp_all_vram = (mtp_layer_.ffn != ffn_kind::moe) ||
                                   (!mtp_layer_.has_helper && !mtp_layer_.has_rhelper && !mtp_layer_.up_table_d && mtp_layer_.exp_tier.empty());

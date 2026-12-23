@@ -2776,6 +2776,34 @@ struct serve_session::impl {
         }
     }
 
+    // One prompt and one written token, dropped again. Not over a conversation kept from the last run.
+    void warm_up() {
+        convo & c = n_par > 1 ? *slots[0]->cv : cv;
+        const int64_t  n = std::min<int64_t>(opt.warmup, n_ctx - 2);
+        if (n < 1 || !c.live().empty()) {
+            return;
+        }
+        const auto           t0 = clk::now();
+        std::vector<int32_t> ids((size_t) n + 1);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            ids[i] = (int32_t) ((1000 + i * 7919) % n_vocab);
+        }
+        std::vector<float> row;
+        append_options     ao;
+        ao.logits     = logits_mode::last;
+        ao.logits_out = &row;
+        ao.chunk      = std::max<int64_t>(1, opt.prefill_chunk);
+        for (int part = 0; part < 2; ++part) {
+            seq_input in;
+            in.n      = part ? 1 : n;
+            in.tokens = ids.data() + (part ? n : 0);
+            row.clear();
+            be.append(c.seq(), in, ao);
+        }
+        be.seq_clear(c.seq());
+        say(strf("maya-nemochonk: warm-up, %lld tokens in %.1f s", (long long) n + 1, ms_between(t0, clk::now()) / 1000.0));
+    }
+
     int work() {
         if (n_par > 1) {
             return work_multi();
@@ -2807,6 +2835,7 @@ int serve_session::run() {
     } else {
         P.cv.load();
     }
+    P.warm_up();
     std::string s;
     for (const std::string & l : serve_info_lines(P.be, P.opt)) {
         s += l + "\n";

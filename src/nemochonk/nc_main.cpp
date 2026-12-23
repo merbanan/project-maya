@@ -1212,6 +1212,7 @@ int run(int argc, char ** argv) {
     so.snapshots_max = snaps;
     so.snapshot_bytes = (uint64_t) mib_val << 20;
     so.snapshot_every = every;
+    so.warmup = env_i64("MAYA_NC_WARMUP_TOKENS", 0, INT32_MAX, is_exl3 && a.backend != "cpu" ? 1024 : 0);
     so.snapshot_written = written;
     so.keep_max = keep_on ? keep_cap : 0;
     so.keep_bytes = keep_mib > 0 ? (uint64_t) keep_mib << 20 : UINT64_MAX;

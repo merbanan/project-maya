@@ -3556,7 +3556,6 @@ missing experts upload without a staging copy. Without it,
 `MAYA_NC_EXL3_BANKS` sets the number of prompt upload buffers (default 2).
 `MAYA_NC_EXL3_ROWS_DECODE=0` launches a token's experts one draft row at a
 time; `MAYA_NC_EXL3_WINDOW_DECODE=0` sends draft checks the prompt way.
-On NVIDIA GPUs, drafting with MTP needs `MAYA_NC_MTP_GRAPH=0` for now.
 
 With a prompt step above 64 tokens the large prompt buffers are lent to the expert cache between prompts, so one
 configuration serves both long prompts and fast answers; `MAYA_NC_WS_LEND=0` turns that off, and
@@ -3566,6 +3565,8 @@ configuration serves both long prompts and fast answers; `MAYA_NC_WS_LEND=0` tur
 the CPU and one expert's upload, and `MAYA_NC_EXL3_SPLIT_THREADS` the CPU threads (all physical cores).
 `MAYA_NC_EXL3_I8_MIN_ROWS=64` (0: off) runs a prompt's experts with 64 to `MAYA_NC_EXL3_I8_MAX_ROWS` (1024) rows in
 groups on the INT8 tensor cores: weights and activations are rounded to 8 bits, so results differ slightly from FP16.
+`MAYA_NC_WARMUP_TOKENS` (1024 for EXL3 on a GPU, 0 otherwise) is a prompt the server reads and drops before it is
+ready, so the first real prompt does not pay for loading kernels and making buffers.
 `MAYA_Q4_SNAPSHOT_EVERY` defaults to 4096 or the prompt step, whichever is larger: a restore point ends a step.
 `MAYA_EXL3_MV_FIXED=0` turns off the decode kernels built for 2, 3 and 4 rows.
 

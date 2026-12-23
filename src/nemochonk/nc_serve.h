@@ -102,6 +102,8 @@ struct serve_options {
 
     int64_t              n_ctx          = 0;     // READY's context; 0: the backend's n_ctx
     int                  parallel       = 1;     // conversations at once: READY's multi=<n>; 1: one, no multi=
+    int64_t              warmup         = 0;      // before READY, read this many tokens and drop them: a first prompt
+                                                  // then finds the kernels loaded and the buffers made
     int64_t              prefill_chunk  = 4096;   // prompt inputs per step: one PP line each, STOP looked at between
     std::vector<int32_t> end_ids;                // the end set (4.4): INFO eos=
     int                  stat_every     = 8;     // a STAT line after every n-th T (0: none)
